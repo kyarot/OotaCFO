@@ -1,0 +1,102 @@
+# Render Blueprint for Oota CFO monorepo
+# Services are cleanly separated by rootDir: frontend/ vs backend/.
+
+services:
+  # 1. Frontend SSR Web Service (TanStack Start + Nitro)
+  - type: web
+    name: oota-cfo-frontend
+    runtime: node
+    rootDir: frontend
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: node .output/server/index.mjs
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: VITE_API_BASE_URL
+        sync: false
+
+  # 2. Backend FastAPI Web Service
+  - type: web
+    name: oota-cfo-backend
+    runtime: python
+    rootDir: backend
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health/live
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: CORS_ORIGINS
+        sync: false
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_MIGRATION_URL
+        sync: false
+      - key: DB_SSL_MODE
+        value: require
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: oota-cfo-redis
+          property: connectionString
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+
+  # 3. Backend Celery Background Worker
+  - type: worker
+    name: oota-cfo-worker
+    runtime: python
+    rootDir: backend
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: celery -A app.tasks.celery_app:celery_app worker --loglevel=info -Q ingestion,chat,reporting
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: ADMIN_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_SSL_MODE
+        value: require
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: oota-cfo-redis
+          property: connectionString
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+
+  # 4. Managed Redis Broker for Celery
+  - type: redis
+    name: oota-cfo-redis
+    plan: starter
+    ipAllowList: []
