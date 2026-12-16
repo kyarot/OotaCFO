@@ -68,7 +68,7 @@ def configure_logging(level: str = "INFO") -> None:
     root_logger.addHandler(handler)
     root_logger.setLevel(level.upper())
 
-    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access", "celery"):
+    for logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         target = logging.getLogger(logger_name)
         target.handlers.clear()
         target.propagate = True

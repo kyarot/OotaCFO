@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from functools import lru_cache
 from typing import Annotated, Literal
 
@@ -13,7 +14,7 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 class Settings(BaseSettings):
     """Environment-driven settings for the Oota CFO backend.
 
-    External services (database, Redis, Gemini, Supabase, Telegram, Sentry)
+    External services (database, Gemini, Supabase, Telegram, Sentry)
     are optional at import/startup time so local development and unit tests
     can boot before external credentials are provisioned.
     """
@@ -35,7 +36,8 @@ class Settings(BaseSettings):
 
     # Explicit CORS origins (never wildcard in production)
     cors_origins: Annotated[list[str], NoDecode] = Field(
-        default_factory=lambda: ["http://localhost:3000"]
+        default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"],
+        validation_alias=AliasChoices("CORS_ORIGINS", "CORS_ALLOWED_ORIGINS"),
     )
 
     # Admin access secret for protected upload/admin endpoints
@@ -53,11 +55,6 @@ class Settings(BaseSettings):
     db_pool_recycle: int = Field(default=1800, ge=60, le=86400)
     db_echo: bool = False
 
-    # Redis & Celery
-    redis_url: SecretStr | None = None
-    celery_broker_url: SecretStr | None = None
-    celery_result_backend: SecretStr | None = None
-
     # External integrations (validated when used in subsequent phases)
     supabase_url: str | None = None
     supabase_secret_key: SecretStr | None = Field(
@@ -65,7 +62,12 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("SUPABASE_SECRET_KEY", "SUPABASE_SERVICE_ROLE_KEY"),
     )
     gemini_api_key: SecretStr | None = None
+    gemini_model: str | None = None
     telegram_bot_token: SecretStr | None = None
+    telegram_bot_username: str | None = None
+    telegram_allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
+    telegram_demo_tenant_id: uuid.UUID | None = None
+    telegram_webhook_secret: SecretStr | None = None
 
     # Optional monitoring
     sentry_dsn: SecretStr | None = None
@@ -75,12 +77,10 @@ class Settings(BaseSettings):
         "admin_api_key",
         "database_url",
         "database_migration_url",
-        "redis_url",
-        "celery_broker_url",
-        "celery_result_backend",
         "supabase_secret_key",
         "gemini_api_key",
         "telegram_bot_token",
+        "telegram_webhook_secret",
         "sentry_dsn",
         mode="before",
     )
@@ -90,13 +90,32 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("supabase_url", mode="before")
+    @field_validator("supabase_url", "gemini_model", "telegram_bot_username", "telegram_demo_tenant_id", mode="before")
     @classmethod
     def _empty_str_to_none(cls, value: object) -> object:
         if isinstance(value, str):
             stripped = value.strip()
             return stripped if stripped else None
         return value
+
+    @field_validator("telegram_allowed_user_ids", mode="before")
+    @classmethod
+    def _parse_telegram_allowed_user_ids(cls, value: object) -> list[int]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return []
+            if stripped.startswith("["):
+                parsed = json.loads(stripped)
+                if not isinstance(parsed, list):
+                    raise ValueError("TELEGRAM_ALLOWED_USER_IDS JSON must be a list of integers.")
+                return [int(item) for item in parsed]
+            return [int(item.strip()) for item in stripped.split(",") if item.strip()]
+        if isinstance(value, list):
+            return [int(item) for item in value]
+        raise ValueError("telegram_allowed_user_ids must be a list or comma-separated integers.")
 
     @field_validator("api_v1_prefix")
     @classmethod
@@ -136,13 +155,6 @@ class Settings(BaseSettings):
                         "(postgresql://, postgres://, or postgresql+psycopg://)."
                     )
 
-        for field_name in ("redis_url", "celery_broker_url", "celery_result_backend"):
-            secret = getattr(self, field_name)
-            if secret is not None:
-                val = secret.get_secret_value().strip()
-                if not val.startswith(("redis://", "rediss://")):
-                    raise ValueError(f"{field_name} must use redis:// or rediss:// scheme.")
-
         if self.app_env == "production":
             if not self.cors_origins or "*" in self.cors_origins:
                 raise ValueError(
@@ -154,24 +166,6 @@ class Settings(BaseSettings):
                 )
 
         return self
-
-    @property
-    def effective_broker_url(self) -> str | None:
-        """Return explicit Celery broker URL or fall back to REDIS_URL."""
-        if self.celery_broker_url is not None:
-            return self.celery_broker_url.get_secret_value().strip()
-        if self.redis_url is not None:
-            return self.redis_url.get_secret_value().strip()
-        return None
-
-    @property
-    def effective_result_backend(self) -> str | None:
-        """Return explicit Celery result backend or fall back to REDIS_URL."""
-        if self.celery_result_backend is not None:
-            return self.celery_result_backend.get_secret_value().strip()
-        if self.redis_url is not None:
-            return self.redis_url.get_secret_value().strip()
-        return None
 
 
 @lru_cache

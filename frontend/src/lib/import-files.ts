@@ -3,9 +3,11 @@ export const ACCEPTED_EXTENSIONS = ["xlsx", "xls", "csv"] as const;
 
 export const DATASET_TYPES = [
   "Auto-detect",
+  "Outlets",
+  "Vendor Master",
+  "Bank Accounts",
   "Daily Sales",
   "Aggregator Payouts",
-  "Vendor Master",
   "Purchase Invoices",
   "Bank Transactions",
   "Catering Invoices",

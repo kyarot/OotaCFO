@@ -1,12 +1,20 @@
-"""Protected administrative financial import endpoints (API_CONTRACT.md)."""
+"""Protected administrative synchronous financial import endpoints (API_CONTRACT.md)."""
 
 from __future__ import annotations
 
+import hashlib
 import hmac
+import json
+import logging
+import queue
+import threading
 import uuid
-from typing import Annotated, Any
+from datetime import datetime, timezone
+from typing import Annotated, Any, Callable, Iterator
 
-from fastapi import APIRouter, Depends, File, Form, Header, Query, Request, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, Form, Header, Query, Request, UploadFile, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -15,12 +23,18 @@ from app.core.exceptions import AppException, AuthenticationError, Configuration
 from app.database.tenant_context import tenant_session, validate_tenant_id
 from app.ingestion.dataset_detector import resolve_explicit_dataset_type
 from app.ingestion.exceptions import FileValidationError
-from app.ingestion.file_storage import SupabaseFileStorage
+from app.ingestion.file_storage import StoredFileObject, SupabaseFileStorage, content_type_for_filename
 from app.ingestion.file_validator import ValidatedUploadFile, validate_uploaded_file
+from app.ingestion.import_report import build_import_report
+from app.ingestion.import_service import (
+    check_duplicate_and_conflicts,
+    commit_staged_import,
+    parse_and_stage_uploads,
+)
 from app.models import ImportBatch, ImportErrorRecord, ImportFile, Tenant
-from app.tasks.ingestion import ensure_redis_configured, ingest_csv, ingest_workbook, validate_import
 
 router = APIRouter(prefix="/admin", tags=["admin-imports"])
+logger = logging.getLogger(__name__)
 
 ALLOWED_MODES = frozenset({"workbook", "csv", "mixed"})
 
@@ -77,20 +91,101 @@ def resolve_tenant_id(
     raise AuthenticationError("X-Tenant-ID header is required when multiple tenants exist.")
 
 
+class CommitImportRequest(BaseModel):
+    """Explicit administrator confirmation payload for Step B database commit."""
+
+    acknowledge_warnings: bool = False
+    allow_partial: bool = False
+
+
+def _format_sync_response(
+    *,
+    batch_id: str,
+    batch_status: str,
+    dry_run: bool,
+    message: str,
+    status_url: str,
+    report: dict[str, Any],
+) -> dict[str, Any]:
+    datasets = [
+        {
+            "dataset": d.get("dataset"),
+            "dataset_kind": d.get("dataset_kind"),
+            "category": d.get("category"),
+            "destination_table": d.get("destination_table"),
+            "total_rows": d.get("total_rows", 0),
+            "accepted": d.get("accepted", 0),
+            "rejected": d.get("rejected", 0),
+            "errors": d.get("errors", 0),
+            "warnings": d.get("warnings", 0),
+            "status": d.get("status", "passed"),
+            "preview_columns": d.get("preview_columns", []),
+            "preview_rows": d.get("preview_rows", []),
+        }
+        for d in report.get("datasets", [])
+    ]
+    errors = [
+        {
+            "description": e.get("description"),
+            "worksheet": e.get("source_sheet"),
+            "row": e.get("source_row_number") or 0,
+            "severity": e.get("severity"),
+            "error_code": e.get("error_code"),
+            "field_name": e.get("field_name"),
+        }
+        for e in report.get("errors", [])
+    ]
+    totals = report.get("totals", {})
+    conflicts = report.get("conflicts", {"has_conflicts": False, "details": []})
+    fatal_count = totals.get("fatal_count", 0)
+    error_count = totals.get("error_count", 0)
+    warning_count = totals.get("warning_count", 0)
+    can_commit = (
+        dry_run
+        and batch_status == "dry_run_completed"
+        and fatal_count == 0
+        and error_count == 0
+        and not bool(conflicts.get("has_conflicts"))
+    )
+    return {
+        "batch_id": batch_id,
+        "status": batch_status,
+        "dry_run": dry_run,
+        "can_commit": can_commit,
+        "requires_warning_acknowledgement": warning_count > 0,
+        "warning_count": warning_count,
+        "error_count": error_count,
+        "fatal_count": fatal_count,
+        "message": message,
+        "status_url": status_url,
+        "commit_url": f"/api/v1/admin/imports/{batch_id}/commit" if dry_run else None,
+        "total_rows": totals.get("total_canonical_rows", 0),
+        "accepted_rows": totals.get("accepted_canonical_rows", 0),
+        "rejected_rows": totals.get("rejected_canonical_rows", 0),
+        "datasets": datasets,
+        "errors": errors,
+        "warnings_sample": report.get("warnings_sample", []),
+        "finding_breakdown": report.get("finding_breakdown", []),
+        "reconciliation_summary": report.get("reconciliation_summary", {}),
+        "conflicts": conflicts,
+    }
+
+
 @router.post(
     "/import",
-    status_code=status.HTTP_202_ACCEPTED,
+    status_code=status.HTTP_200_OK,
 )
-async def start_admin_import(
+async def import_financial_data(
     request: Request,
     files: Annotated[list[UploadFile], File(...)],
     dataset_type: Annotated[str, Form()] = "Auto-detect",
     mode: Annotated[str, Form()] = "workbook",
-    dry_run: Annotated[bool, Form()] = False,
+    dry_run: Annotated[bool, Form()] = True,
+    allow_partial: Annotated[bool, Form()] = False,
     _admin: str = Depends(verify_admin_token),
     tenant_id: uuid.UUID = Depends(resolve_tenant_id),
 ) -> dict[str, Any]:
-    """Validate uploaded files, persist to private Supabase Storage, and enqueue Celery ingestion."""
+    """Synchronously validate, store raw files, normalize, validate, and report/commit imports."""
     settings = _get_app_settings(request)
     if not files:
         raise FileValidationError("At least one file must be uploaded.")
@@ -101,44 +196,74 @@ async def start_admin_import(
         )
     resolve_explicit_dataset_type(dataset_type)
 
+    # 1. Validate files, magic bytes, archive structure, and SHA-256
     validated_files: list[ValidatedUploadFile] = []
+    file_tuples: list[tuple[str, bytes]] = []
     for upload in files:
         raw_bytes = await upload.read()
         vf = validate_uploaded_file(upload.filename or "upload", raw_bytes)
         validated_files.append(vf)
-
-    # Require live Redis/Celery broker before accepting async job (no fake submission)
-    ensure_redis_configured(settings)
+        file_tuples.append((vf.original_filename, vf.content))
 
     factory = _get_session_factory(request)
     storage: SupabaseFileStorage = getattr(request.app.state, "file_storage", None) or SupabaseFileStorage(settings)
 
-    # Check SHA-256 exact duplicate before storing duplicate objects
+    # 2. Check SHA-256 exact duplicate against prior committed batches before storing duplicate files
     with tenant_session(factory, tenant_id) as sess:
-        for vf in validated_files:
-            existing = sess.scalars(
+        if len(validated_files) == 1:
+            existing_committed = sess.scalars(
                 select(ImportFile)
                 .join(ImportBatch, ImportFile.import_batch_id == ImportBatch.id)
                 .where(
                     ImportFile.tenant_id == tenant_id,
-                    ImportFile.file_sha256 == vf.sha256,
+                    ImportFile.file_sha256 == validated_files[0].sha256,
                     ImportBatch.status.in_(("completed", "completed_with_errors")),
                 )
                 .limit(1)
             ).first()
-            if existing is not None and len(validated_files) == 1:
-                return {
-                    "batch_id": str(existing.import_batch_id),
-                    "status": "duplicate",
-                    "message": "Identical file checksum already imported previously; skipping duplicate ingestion.",
-                    "status_url": f"{settings.api_v1_prefix}/admin/imports/{existing.import_batch_id}",
-                }
+            if existing_committed is not None and not dry_run:
+                prior_batch = sess.get(ImportBatch, existing_committed.import_batch_id)
+                prior_report = (prior_batch.summary_payload if prior_batch else None) or {}
+                return _format_sync_response(
+                    batch_id=str(existing_committed.import_batch_id),
+                    batch_status="duplicate",
+                    dry_run=False,
+                    message="Identical file checksum already imported previously; skipping duplicate ingestion.",
+                    status_url=f"{settings.api_v1_prefix}/admin/imports/{existing_committed.import_batch_id}",
+                    report=prior_report,
+                )
 
-        batch = ImportBatch(
+    # 3. Store original files in private Supabase Storage under {tenant_id}/{batch_id}/{safe_filename}
+    batch_id = uuid.uuid4()
+    stored_by_safe: dict[str, StoredFileObject] = {}
+    for vf in validated_files:
+        logger.info(
+            "Uploading raw file to private Supabase Storage",
+            extra={"batch_id": str(batch_id), "safe_filename": vf.safe_filename, "size_bytes": vf.size_bytes},
+        )
+        stored_obj = storage.upload_raw_file(
             tenant_id=tenant_id,
-            status="queued",
-            current_stage="queued",
-            progress_percent=0,
+            import_batch_id=batch_id,
+            safe_filename=vf.safe_filename,
+            content=vf.content,
+            sha256=vf.sha256,
+            content_type=content_type_for_filename(vf.safe_filename),
+        )
+        stored_by_safe[vf.safe_filename] = stored_obj
+
+    logger.info(
+        "Running Step A parsing and Pandera/financial validation",
+        extra={"batch_id": str(batch_id), "mode": mode, "dataset_type": dataset_type},
+    )
+
+    # 4. Parse, normalize, validate, and persist report/commit inside transaction-scoped tenant_session
+    with tenant_session(factory, tenant_id) as sess:
+        batch = ImportBatch(
+            id=batch_id,
+            tenant_id=tenant_id,
+            status="processing",
+            current_stage="validating",
+            progress_percent=50,
             dataset_type=dataset_type,
             mode=mode,
             total_files=len(validated_files),
@@ -148,13 +273,7 @@ async def start_admin_import(
         sess.flush()
 
         for vf in validated_files:
-            stored = storage.upload_raw_file(
-                tenant_id=tenant_id,
-                import_batch_id=batch.id,
-                safe_filename=vf.safe_filename,
-                content=vf.content,
-                sha256=vf.sha256,
-            )
+            stored = stored_by_safe[vf.safe_filename]
             sess.add(
                 ImportFile(
                     tenant_id=tenant_id,
@@ -168,27 +287,340 @@ async def start_admin_import(
                     status="uploaded",
                 )
             )
-        batch_id_str = str(batch.id)
+        sess.flush()
 
-    is_csv_only = all(vf.extension == ".csv" for vf in validated_files) or mode == "csv"
-    if dry_run:
-        validate_import.delay(
-            tenant_id=str(tenant_id),
-            batch_id=batch_id_str,
+        _, staging = parse_and_stage_uploads(
+            file_tuples,
             dataset_type=dataset_type,
-            mode="csv" if is_csv_only else mode,
+            mode=mode,
+            session=sess,
+            tenant_id=tenant_id,
         )
-    elif is_csv_only:
-        ingest_csv.delay(tenant_id=str(tenant_id), batch_id=batch_id_str, dataset_type=dataset_type)
-    else:
-        ingest_workbook.delay(tenant_id=str(tenant_id), batch_id=batch_id_str, dataset_type=dataset_type)
 
-    return {
-        "batch_id": batch_id_str,
-        "status": "queued",
-        "message": "Import request accepted",
-        "status_url": f"{settings.api_v1_prefix}/admin/imports/{batch_id_str}",
-    }
+        if dry_run:
+            # Strictly never insert raw_import_rows or canonical financial rows in dry_run mode
+            conflict_info = check_duplicate_and_conflicts(
+                sess,
+                tenant_id=tenant_id,
+                validated_files=validated_files,
+                staging=staging,
+            )
+            report = build_import_report(
+                files=validated_files,
+                staging=staging,
+                dry_run=True,
+                conflict_summary=conflict_info,
+            )
+            has_errors = staging.has_fatal or staging.error_count > 0
+            batch.status = "dry_run_failed" if has_errors else "dry_run_completed"
+            batch.current_stage = "failed" if has_errors else "completed"
+            batch.progress_percent = 100
+            batch.total_rows = staging.total_canonical_rows
+            batch.accepted_rows = staging.accepted_canonical_rows
+            batch.rejected_rows = staging.rejected_canonical_rows
+            batch.summary_payload = report
+            batch.completed_at = datetime.now(timezone.utc)
+            if has_errors:
+                batch.error_message = (
+                    f"Dry-run validation found {staging.error_count} error(s) and "
+                    f"{report['totals']['fatal_count']} fatal error(s)."
+                )
+            sess.flush()
+            logger.info(
+                "Step A dry-run completed (0 financial rows written to PostgreSQL)",
+                extra={
+                    "batch_id": str(batch.id),
+                    "status": batch.status,
+                    "accepted_rows": batch.accepted_rows,
+                    "rejected_rows": batch.rejected_rows,
+                    "warnings": report.get("totals", {}).get("warning_count", 0),
+                },
+            )
+            return _format_sync_response(
+                batch_id=str(batch.id),
+                batch_status=batch.status,
+                dry_run=True,
+                message="Dry-run validation completed without committing financial rows.",
+                status_url=f"{settings.api_v1_prefix}/admin/imports/{batch.id}",
+                report=report,
+            )
+
+        commit_result = commit_staged_import(
+            sess,
+            tenant_id=tenant_id,
+            batch=batch,
+            validated_files=validated_files,
+            stored_objects=stored_by_safe,
+            staging=staging,
+            allow_partial=allow_partial,
+        )
+        report = commit_result.get("report") or batch.summary_payload or {}
+        return _format_sync_response(
+            batch_id=str(batch.id),
+            batch_status=commit_result["status"],
+            dry_run=False,
+            message=f"Import finished with status '{commit_result['status']}'.",
+            status_url=f"{settings.api_v1_prefix}/admin/imports/{batch.id}",
+            report=report,
+        )
+
+
+def _execute_commit_core(
+    *,
+    batch_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    opts: CommitImportRequest,
+    factory: sessionmaker[Session],
+    storage: SupabaseFileStorage,
+    settings: Settings,
+    emit: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
+    """Download from Storage, verify checksum, validate, and commit into Supabase PostgreSQL."""
+    def _log_and_emit(
+        *,
+        stage: str,
+        percent: int,
+        message: str,
+        table: str | None = None,
+    ) -> None:
+        logger.info(
+            message,
+            extra={"batch_id": str(batch_id), "stage": stage, "percent": percent, "table": table},
+        )
+        emit(
+            {
+                "type": "progress",
+                "stage": stage,
+                "percent": percent,
+                "table": table,
+                "rows_processed": 0,
+                "rows_total": 0,
+                "message": message,
+            }
+        )
+
+    with tenant_session(factory, tenant_id) as sess:
+        batch = sess.scalars(
+            select(ImportBatch).where(
+                ImportBatch.tenant_id == tenant_id,
+                ImportBatch.id == batch_id,
+            )
+        ).first()
+        if batch is None:
+            raise AppException(
+                f"Import batch '{batch_id}' not found.",
+                code="not_found",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+        if batch.status in ("completed", "completed_with_errors"):
+            prior_report = batch.summary_payload or {}
+            return _format_sync_response(
+                batch_id=str(batch.id),
+                batch_status="duplicate",
+                dry_run=False,
+                message="Import batch has already been committed; skipping duplicate commit.",
+                status_url=f"{settings.api_v1_prefix}/admin/imports/{batch.id}",
+                report=prior_report,
+            )
+
+        if batch.status not in ("dry_run_completed", "dry_run_failed", "requires_review"):
+            raise AppException(
+                f"Import batch '{batch.id}' is in state '{batch.status}' and cannot be committed.",
+                code="invalid_batch_state",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+
+        imp_files = sess.scalars(
+            select(ImportFile)
+            .where(
+                ImportFile.tenant_id == tenant_id,
+                ImportFile.import_batch_id == batch.id,
+            )
+            .order_by(ImportFile.created_at.asc())
+        ).all()
+        if not imp_files:
+            raise AppException(
+                f"Import batch '{batch.id}' has no stored files.",
+                code="missing_import_files",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        _log_and_emit(
+            stage="downloading",
+            percent=5,
+            message=f"Downloading {len(imp_files)} original file(s) from private Supabase Storage...",
+        )
+        file_tuples: list[tuple[str, bytes]] = []
+        stored_by_safe: dict[str, StoredFileObject] = {}
+        for imp_file in imp_files:
+            if not imp_file.storage_path:
+                raise AppException(
+                    f"Stored object path missing for '{imp_file.original_filename}'.",
+                    code="missing_storage_path",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+            raw_bytes = storage.download_raw_file(object_path=imp_file.storage_path)
+            actual_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            if actual_sha256 != imp_file.file_sha256:
+                raise AppException(
+                    f"Checksum mismatch for stored file '{imp_file.original_filename}'.",
+                    code="storage_checksum_mismatch",
+                    status_code=status.HTTP_409_CONFLICT,
+                )
+            file_tuples.append((imp_file.original_filename, raw_bytes))
+            safe_name = imp_file.storage_path.rsplit("/", 1)[-1]
+            stored_by_safe[safe_name] = StoredFileObject(
+                bucket=imp_file.storage_bucket or storage.bucket,
+                path=imp_file.storage_path,
+                sha256=imp_file.file_sha256,
+                size_bytes=imp_file.file_size_bytes,
+                uploaded_at=imp_file.created_at,
+            )
+
+        _log_and_emit(
+            stage="validating",
+            percent=15,
+            message="SHA-256 verified. Re-parsing & validating datasets before PostgreSQL commit...",
+        )
+        validated_files, staging = parse_and_stage_uploads(
+            file_tuples,
+            dataset_type=batch.dataset_type,
+            mode=batch.mode,
+            session=sess,
+            tenant_id=tenant_id,
+        )
+        if staging.has_fatal or (staging.error_count > 0 and not opts.allow_partial):
+            raise AppException(
+                f"Validation failed with {staging.error_count} error(s) and cannot be committed.",
+                code="validation_failed",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        if staging.warning_count > 0 and not opts.acknowledge_warnings:
+            raise AppException(
+                f"{staging.warning_count} warning(s) require explicit acknowledgement before commit.",
+                code="warnings_not_acknowledged",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+
+        commit_result = commit_staged_import(
+            sess,
+            tenant_id=tenant_id,
+            batch=batch,
+            validated_files=validated_files,
+            stored_objects=stored_by_safe,
+            staging=staging,
+            allow_partial=opts.allow_partial,
+            progress_callback=emit,
+        )
+        if commit_result["status"] in ("completed", "completed_with_errors"):
+            for imp_file in imp_files:
+                imp_file.status = "committed"
+            sess.flush()
+        report = commit_result.get("report") or batch.summary_payload or {}
+        formatted = _format_sync_response(
+            batch_id=str(batch.id),
+            batch_status=commit_result["status"],
+            dry_run=False,
+            message=f"Import committed with status '{commit_result['status']}'.",
+            status_url=f"{settings.api_v1_prefix}/admin/imports/{batch.id}",
+            report=report,
+        )
+
+    _log_and_emit(
+        stage="committed",
+        percent=100,
+        message=f"PostgreSQL transaction committed to Supabase ({formatted['accepted_rows']} accepted rows).",
+    )
+    return formatted
+
+
+@router.post(
+    "/imports/{batch_id}/commit",
+    status_code=status.HTTP_200_OK,
+    response_model=None,
+)
+def commit_import_batch(
+    batch_id: uuid.UUID,
+    request: Request,
+    stream: Annotated[bool, Query()] = False,
+    payload: Annotated[CommitImportRequest | None, Body()] = None,
+    _admin: str = Depends(verify_admin_token),
+    tenant_id: uuid.UUID = Depends(resolve_tenant_id),
+) -> dict[str, Any] | StreamingResponse:
+    """Step B: Explicitly commit a validated dry-run batch from private Storage to PostgreSQL."""
+    settings = _get_app_settings(request)
+    opts = payload or CommitImportRequest()
+    factory = _get_session_factory(request)
+    storage: SupabaseFileStorage = getattr(request.app.state, "file_storage", None) or SupabaseFileStorage(settings)
+
+    if not stream:
+        return _execute_commit_core(
+            batch_id=batch_id,
+            tenant_id=tenant_id,
+            opts=opts,
+            factory=factory,
+            storage=storage,
+            settings=settings,
+            emit=lambda _event: None,
+        )
+
+    # Pre-check existence/state cleanly before opening NDJSON stream
+    with tenant_session(factory, tenant_id) as sess:
+        pre_batch = sess.scalars(
+            select(ImportBatch).where(
+                ImportBatch.tenant_id == tenant_id,
+                ImportBatch.id == batch_id,
+            )
+        ).first()
+        if pre_batch is None:
+            raise AppException(
+                f"Import batch '{batch_id}' not found.",
+                code="not_found",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+
+    def _event_stream() -> Iterator[str]:
+        q: queue.Queue[str | None] = queue.Queue()
+
+        def _push(ev: dict[str, Any]) -> None:
+            q.put(json.dumps(ev, default=str) + "\n")
+
+        def _worker() -> None:
+            try:
+                final_data = _execute_commit_core(
+                    batch_id=batch_id,
+                    tenant_id=tenant_id,
+                    opts=opts,
+                    factory=factory,
+                    storage=storage,
+                    settings=settings,
+                    emit=_push,
+                )
+                q.put(json.dumps({"type": "result", "data": final_data}, default=str) + "\n")
+            except AppException as exc:
+                logger.warning("Commit aborted: %s", exc.message, extra={"code": exc.code, "batch_id": str(batch_id)})
+                q.put(json.dumps({"type": "error", "code": exc.code, "message": exc.message}) + "\n")
+            except Exception as exc:
+                logger.exception("Unexpected error during streaming Supabase commit", extra={"batch_id": str(batch_id)})
+                q.put(json.dumps({"type": "error", "code": "commit_failed", "message": f"Database commit failed ({type(exc).__name__})."}) + "\n")
+            finally:
+                q.put(None)
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            yield item
+        thread.join(timeout=1.0)
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="application/x-ndjson",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+    )
 
 
 @router.get("/imports/{batch_id}")
@@ -198,7 +630,7 @@ def get_import_status(
     _admin: str = Depends(verify_admin_token),
     tenant_id: uuid.UUID = Depends(resolve_tenant_id),
 ) -> dict[str, Any]:
-    """Return real persisted import stage, datasets summary, and errors for a batch."""
+    """Return persisted import batch result, datasets summary, and errors."""
     factory = _get_session_factory(request)
     with tenant_session(factory, tenant_id) as sess:
         batch = sess.scalars(
@@ -244,10 +676,21 @@ def get_import_status(
                 "field_name": e.field_name,
             }
             for e in err_rows
+        ] or [
+            {
+                "description": e.get("description"),
+                "worksheet": e.get("source_sheet"),
+                "row": e.get("source_row_number") or 0,
+                "severity": e.get("severity"),
+                "error_code": e.get("error_code"),
+                "field_name": e.get("field_name"),
+            }
+            for e in summary.get("errors", [])
         ]
         return {
             "batch_id": str(batch.id),
             "status": batch.status,
+            "dry_run": bool(summary.get("dry_run", True)),
             "progress_percent": batch.progress_percent,
             "current_stage": batch.current_stage,
             "dataset_type": batch.dataset_type,
@@ -298,6 +741,12 @@ def list_import_history(
                 "progress_percent": b.progress_percent,
                 "dataset_type": b.dataset_type,
                 "mode": b.mode,
+                "dry_run": bool((b.summary_payload or {}).get("dry_run", b.status.startswith("dry_run"))),
+                "file_names": [
+                    f.get("filename")
+                    for f in (b.summary_payload or {}).get("files", [])
+                    if isinstance(f, dict) and f.get("filename")
+                ],
                 "total_files": b.total_files,
                 "total_rows": b.total_rows,
                 "accepted_rows": b.accepted_rows,

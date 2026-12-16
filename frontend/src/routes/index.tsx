@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Info } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { Header } from "@/components/import/Header";
 import { ImportConfiguration } from "@/components/import/ImportConfiguration";
 import { ImportHistory } from "@/components/import/ImportHistory";
@@ -9,7 +9,15 @@ import { UploadDropzone } from "@/components/import/UploadDropzone";
 import { UploadProgress } from "@/components/import/UploadProgress";
 import { ValidationSummary } from "@/components/import/ValidationSummary";
 import { getImportMode, isAccepted, type DatasetType } from "@/lib/import-files";
-import { isBackendConfigured, uploadImport, type ImportResult } from "@/lib/import-service";
+import {
+  commitImport,
+  fetchImportHistory,
+  isBackendConfigured,
+  uploadImport,
+  type CommitProgressEvent,
+  type ImportHistoryItem,
+  type ImportResult,
+} from "@/lib/import-service";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -79,17 +87,39 @@ const SAMPLE_STATES: { label: string; phase: Phase }[] = [
 
 function Index() {
   const connected = isBackendConfigured();
+  const [adminKey, setAdminKey] = useState("");
   const [files, setFiles] = useState<SelectedFile[]>([]);
   const [skipped, setSkipped] = useState<string[]>([]);
   const [datasetType, setDatasetType] = useState<DatasetType>("Auto-detect");
   const [phase, setPhase] = useState<Phase>("idle");
   const [percent, setPercent] = useState(0);
   const [result, setResult] = useState<ImportResult | null>(null);
+  const [committing, setCommitting] = useState(false);
+  const [commitProgress, setCommitProgress] = useState<CommitProgressEvent | null>(null);
+  const [commitLogs, setCommitLogs] = useState<string[]>([]);
   const [sample, setSample] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [historyItems, setHistoryItems] = useState<ImportHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
-  const busy = !sample && (phase === "uploading" || phase === "processing");
+  const busy = (!sample && (phase === "uploading" || phase === "processing")) || committing;
   const mode = getImportMode(files.map((f) => f.file.name));
+
+  const loadHistory = useCallback(async () => {
+    const trimmed = adminKey.trim();
+    if (!connected || !trimmed) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const resp = await fetchImportHistory({ adminKey: trimmed });
+      setHistoryItems(resp.items);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : "Failed to load import history.");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [adminKey, connected]);
 
   const reset = () => {
     setPhase("idle");
@@ -125,6 +155,11 @@ function Index() {
       );
       return;
     }
+    if (!adminKey.trim()) {
+      setPhase("idle");
+      setNotice("Enter your Admin Access Key before validating or importing files.");
+      return;
+    }
     setNotice(null);
     setPercent(0);
     setPhase("uploading");
@@ -133,6 +168,8 @@ function Index() {
         files: files.map((f) => f.file),
         datasetType,
         mode,
+        dryRun: true,
+        adminKey: adminKey.trim(),
         onProgress: (p) => {
           setPercent(p);
           if (p >= 100) setPhase("processing");
@@ -142,9 +179,51 @@ function Index() {
       setPhase(
         res.errors.length > 0 || res.datasets.some((d) => d.rejected > 0) ? "errors" : "success",
       );
+      void loadHistory();
     } catch (err) {
       setPhase("idle");
       setNotice(err instanceof Error ? err.message : "The upload failed.");
+    }
+  };
+
+  const handleConfirmCommit = async (acknowledgeWarnings: boolean) => {
+    if (!result?.batchId || !adminKey.trim()) return;
+    setCommitting(true);
+    setCommitProgress({
+      stage: "connecting",
+      percent: 2,
+      rowsProcessed: 0,
+      rowsTotal: 0,
+      message: "Sending commit request to backend & Supabase...",
+    });
+    setCommitLogs([]);
+    setNotice(null);
+    try {
+      const committed = await commitImport({
+        batchId: result.batchId,
+        adminKey: adminKey.trim(),
+        acknowledgeWarnings,
+        onProgress: (ev) => {
+          setCommitProgress(ev);
+          setCommitLogs((prev) => {
+            const stamp = new Date().toLocaleTimeString();
+            const entry = `[${stamp}] ${ev.percent}% — ${ev.message}`;
+            if (prev[prev.length - 1]?.endsWith(ev.message)) return prev;
+            return [...prev.slice(-19), entry];
+          });
+        },
+      });
+      setResult(committed);
+      setPhase(
+        committed.errors.length > 0 || committed.datasets.some((d) => d.rejected > 0)
+          ? "errors"
+          : "success",
+      );
+      void loadHistory();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : "Database commit failed.");
+    } finally {
+      setCommitting(false);
     }
   };
 
@@ -164,11 +243,11 @@ function Index() {
           Import your financial data.
         </h1>
         <p className="mt-3 max-w-xl text-[15px] leading-relaxed text-muted-foreground">
-          Upload your restaurant's financial workbooks or CSV files. We'll validate, organize and
-          prepare your data for financial analysis.
+          Upload your restaurant's financial workbooks or CSV files. We'll validate, preview and
+          commit your data after explicit confirmation.
         </p>
 
-        {!connected && (
+        {!connected ? (
           <p className="mt-8 flex items-start gap-2.5 rounded-xl border border-border bg-surface px-4 py-3 text-sm text-muted-foreground">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-foreground" aria-hidden="true" />
             <span>
@@ -177,6 +256,36 @@ function Index() {
               stored.
             </span>
           </p>
+        ) : (
+          <div className="mt-8 rounded-xl border border-border bg-surface p-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+              <div className="flex-1 space-y-1">
+                <label htmlFor="admin-access-key" className="block text-xs font-medium">
+                  Admin Access Key
+                </label>
+                <input
+                  id="admin-access-key"
+                  type="password"
+                  value={adminKey}
+                  onChange={(e) => setAdminKey(e.target.value)}
+                  placeholder="Enter ADMIN_API_KEY (held in memory only)"
+                  autoComplete="off"
+                  className="w-full rounded-lg border border-border bg-background px-3 py-2 font-mono text-sm outline-none focus:border-foreground"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadHistory()}
+                disabled={!adminKey.trim() || historyLoading}
+                className="btn-3d-light rounded-lg px-4 py-2 text-sm font-medium disabled:opacity-40"
+              >
+                {historyLoading ? "Loading..." : "Load history"}
+              </button>
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">
+              Stored in session memory only — never written to localStorage or browser cookies.
+            </p>
+          </div>
         )}
 
         <div className="mt-6 space-y-6">
@@ -276,12 +385,25 @@ function Index() {
           )}
 
           {(phase === "success" || phase === "errors") && result && (
-            <ValidationSummary result={result} />
+            <ValidationSummary
+              result={result}
+              committing={committing}
+              commitProgress={commitProgress}
+              commitLogs={commitLogs}
+              onConfirmCommit={handleConfirmCommit}
+            />
           )}
         </div>
 
         <div className="mt-16">
-          <ImportHistory />
+          <ImportHistory
+            connected={connected}
+            hasAdminKey={Boolean(adminKey.trim())}
+            items={historyItems}
+            loading={historyLoading}
+            error={historyError}
+            onRefresh={() => void loadHistory()}
+          />
         </div>
       </main>
     </div>

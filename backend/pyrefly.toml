@@ -1,0 +1,4 @@
+project-includes = ["app", "tests", "scripts", "migrations"]
+project-excludes = [".venv"]
+search-path = ["."]
+python-interpreter-path = ".venv/bin/python"

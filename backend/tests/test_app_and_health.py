@@ -37,7 +37,7 @@ def test_readiness_does_not_fake_healthy_when_unconfigured() -> None:
         body = res.json()
         assert body["status"] == "not_ready"
         assert body["dependencies"]["database"] == {"configured": False, "status": "unconfigured"}
-        assert body["dependencies"]["redis"] == {"configured": False, "status": "unconfigured"}
+        assert "redis" not in body["dependencies"]
         assert body["dependencies"]["supabase_storage"] == {"configured": False}
         assert body["dependencies"]["gemini"] == {"configured": False}
         assert body["dependencies"]["telegram"] == {"configured": False}
@@ -49,10 +49,6 @@ def test_readiness_returns_200_when_mocked_dependencies_healthy(monkeypatch) -> 
         "app.api.health.check_database_health",
         lambda settings, engine=None: {"configured": True, "status": "healthy"},
     )
-    monkeypatch.setattr(
-        "app.api.health.check_redis_health",
-        lambda settings: {"configured": True, "status": "healthy"},
-    )
 
     app = create_app(_make_settings(admin_api_key="test-admin-secret-key"))
     with TestClient(app) as client:
@@ -61,7 +57,7 @@ def test_readiness_returns_200_when_mocked_dependencies_healthy(monkeypatch) -> 
         body = res.json()
         assert body["status"] == "ready"
         assert body["dependencies"]["database"]["status"] == "healthy"
-        assert body["dependencies"]["redis"]["status"] == "healthy"
+        assert "redis" not in body["dependencies"]
         assert body["dependencies"]["admin_auth"] == {"configured": True}
 
 
@@ -73,10 +69,6 @@ def test_readiness_returns_503_unhealthy_when_dependency_check_fails(monkeypatch
             "status": "unhealthy",
             "detail": "OperationalError",
         },
-    )
-    monkeypatch.setattr(
-        "app.api.health.check_redis_health",
-        lambda settings: {"configured": True, "status": "healthy"},
     )
 
     app = create_app(_make_settings())

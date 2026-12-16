@@ -638,15 +638,35 @@ _PROCESS_PRIORITY: dict[DatasetKind, int] = {
 }
 
 
+_CANONICAL_SHEET_BY_KIND: dict[str, DatasetKind] = {
+    "Readme": DatasetKind.README,
+    "Summary": DatasetKind.SUMMARY,
+    "Outlets": DatasetKind.OUTLETS,
+    "Daily sales": DatasetKind.DAILY_SALES,
+    "Catering invoices": DatasetKind.CATERING_INVOICES,
+    "Aggregator payouts": DatasetKind.AGGREGATOR_PAYOUTS,
+    "Vendors": DatasetKind.VENDORS,
+    "Purchase invoices": DatasetKind.PURCHASE_INVOICES,
+    "Vendor payables": DatasetKind.VENDOR_PAYABLES,
+    "Petty cash": DatasetKind.PETTY_CASH,
+    "Cash-UPI variance": DatasetKind.CASH_UPI_VARIANCE,
+    "Bank accounts": DatasetKind.BANK_ACCOUNTS,
+    "Bank statement": DatasetKind.BANK_STATEMENT,
+}
+
+
 def stage_parsed_datasets(
     parsed_datasets: list[ParsedDataset],
     *,
     unknown_sheets: list[str] | None = None,
     existing_outlets: OutletLookupIndex | None = None,
     existing_vendors: dict[str, dict[str, Any]] | None = None,
+    existing_account_codes: set[str] | None = None,
 ) -> StagingBatchResult:
     """Normalize, structurally validate (Pandera), and cross-check all parsed datasets."""
     result = StagingBatchResult(unknown_sheets=list(unknown_sheets or []))
+    known_accounts: set[str] = set(existing_account_codes or set())
+    has_db_context = existing_account_codes is not None
     if existing_outlets is not None:
         result.outlet_index = existing_outlets
     if existing_vendors is not None:
@@ -748,6 +768,47 @@ def stage_parsed_datasets(
                 )
             elif kind == DatasetKind.VENDORS and not row_errors and norm.get("vendor_id"):
                 result.vendors_by_id[norm["vendor_id"]] = norm
+            elif kind == DatasetKind.BANK_ACCOUNTS and not row_errors and norm.get("account_code"):
+                known_accounts.add(norm["account_code"])
+
+            if has_db_context and kind == DatasetKind.DAILY_SALES and not sr.errors:
+                ocode = norm.get("outlet_code")
+                if not ocode or ocode.strip().upper() not in result.outlet_index.code_to_name:
+                    sr.errors.append(
+                        _err(
+                            ds.source_sheet,
+                            pr.source_row_number,
+                            "Outlet code",
+                            "unknown_outlet",
+                            f"Unknown outlet code '{ocode}'. Upload Outlets CSV first if master outlets are not imported yet.",
+                            ocode,
+                        )
+                    )
+            if has_db_context and kind == DatasetKind.PURCHASE_INVOICES and not sr.errors:
+                vid = norm.get("vendor_id")
+                if not vid or vid not in result.vendors_by_id:
+                    sr.errors.append(
+                        _err(
+                            ds.source_sheet,
+                            pr.source_row_number,
+                            "Vendor ID",
+                            "purchase_unknown_vendor_id",
+                            f"Vendor ID '{vid}' does not exist in Vendors master. Upload Vendor Master CSV first.",
+                            vid,
+                        )
+                    )
+
+        if has_db_context and kind == DatasetKind.BANK_STATEMENT and "MAIN_HDFC_4521" not in known_accounts:
+            staged_ds.findings.append(
+                ValidationFinding(
+                    severity="ERROR",
+                    error_code="missing_master_bank_account",
+                    source_sheet=ds.source_sheet,
+                    source_row_number=None,
+                    field_name="Account",
+                    description="Bank statement requires Bank accounts master ('MAIN_HDFC_4521'). Upload Bank accounts CSV first.",
+                )
+            )
 
         # Run Pandera structural checks & deterministic Decimal financial checks on rows that parsed cleanly
         valid_for_pandera = [rec for rec, sr in zip(norm_records, staged_rows) if sr.is_accepted]
@@ -784,8 +845,13 @@ def stage_parsed_datasets(
     result.reconciliation_summary = recon_summary
 
     ds_by_sheet = {d.source_sheet: d for d in result.datasets}
+    ds_by_kind = {d.dataset_kind: d for d in result.datasets}
     for f in rel_findings + dq_findings:
         target_ds = ds_by_sheet.get(f.source_sheet)
+        if target_ds is None:
+            mapped_kind = _CANONICAL_SHEET_BY_KIND.get(f.source_sheet)
+            if mapped_kind is not None:
+                target_ds = ds_by_kind.get(mapped_kind)
         if target_ds is not None:
             target_ds.findings.append(f)
             if f.severity in ("ERROR", "FATAL") and f.source_row_number:
@@ -793,6 +859,8 @@ def stage_parsed_datasets(
                     if sr.source_row_number == f.source_row_number:
                         sr.errors.append(f)
                         break
+        else:
+            result.findings.append(f)
 
     for d in result.datasets:
         result.findings.extend(d.findings)

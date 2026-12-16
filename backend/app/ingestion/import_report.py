@@ -5,8 +5,29 @@ from __future__ import annotations
 from collections import Counter
 from typing import Any
 
+from app.ingestion.dataset_detector import DatasetKind
 from app.ingestion.file_validator import ValidatedUploadFile
 from app.ingestion.staging import StagingBatchResult
+
+DESTINATION_TABLES: dict[DatasetKind, str] = {
+    DatasetKind.README: "source_snapshots",
+    DatasetKind.SUMMARY: "source_snapshots",
+    DatasetKind.VENDOR_PAYABLES: "source_snapshots",
+    DatasetKind.OUTLETS: "outlets (+ cost_centers)",
+    DatasetKind.VENDORS: "vendors",
+    DatasetKind.BANK_ACCOUNTS: "financial_accounts",
+    DatasetKind.DAILY_SALES: "daily_sales",
+    DatasetKind.CATERING_INVOICES: "catering_invoices",
+    DatasetKind.AGGREGATOR_PAYOUTS: "aggregator_settlements",
+    DatasetKind.PURCHASE_INVOICES: "purchase_invoices",
+    DatasetKind.PETTY_CASH: "petty_cash_transactions",
+    DatasetKind.CASH_UPI_VARIANCE: "cash_upi_variances",
+    DatasetKind.BANK_STATEMENT: "bank_transactions",
+}
+
+
+def _clean_preview_row(payload: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in payload.items() if not k.startswith("_")}
 
 
 def build_import_report(
@@ -31,11 +52,17 @@ def build_import_report(
             status = "warning"
         else:
             status = "passed"
+        preview_rows = [
+            _clean_preview_row(sr.normalized_payload)
+            for sr in ds.rows[:5]
+        ]
+        preview_columns = list(preview_rows[0].keys()) if preview_rows else []
         datasets_summary.append(
             {
                 "dataset": ds.source_sheet,
                 "dataset_kind": ds.dataset_kind.value,
                 "category": ds.category,
+                "destination_table": DESTINATION_TABLES.get(ds.dataset_kind, "unknown"),
                 "total_rows": ds.total_rows,
                 "accepted": ds.accepted_rows,
                 "rejected": ds.rejected_rows,
@@ -43,6 +70,8 @@ def build_import_report(
                 "warnings": ds_warnings,
                 "status": status,
                 "unknown_columns": ds.unknown_columns,
+                "preview_columns": preview_columns,
+                "preview_rows": preview_rows,
             }
         )
 

@@ -13,7 +13,6 @@ def test_settings_boot_without_external_credentials() -> None:
     assert settings.app_name == "Oota CFO API"
     assert settings.app_env == "development"
     assert settings.database_url is None
-    assert settings.effective_broker_url is None
     assert settings.admin_api_key is None
 
 
@@ -29,12 +28,10 @@ def test_empty_secret_strings_normalize_to_none() -> None:
     settings = Settings(
         _env_file=None,
         database_url="   ",
-        redis_url="",
         admin_api_key=" ",
         sentry_dsn="",
     )
     assert settings.database_url is None
-    assert settings.redis_url is None
     assert settings.admin_api_key is None
     assert settings.sentry_dsn is None
 
@@ -42,11 +39,6 @@ def test_empty_secret_strings_normalize_to_none() -> None:
 def test_invalid_database_scheme_raises_validation_error() -> None:
     with pytest.raises(ValidationError, match="PostgreSQL scheme"):
         Settings(_env_file=None, database_url="mysql://user:pass@localhost/db")
-
-
-def test_invalid_redis_scheme_raises_validation_error() -> None:
-    with pytest.raises(ValidationError, match="redis:// or rediss://"):
-        Settings(_env_file=None, redis_url="http://localhost:6379/0")
 
 
 def test_invalid_api_prefix_raises_validation_error() -> None:
@@ -78,3 +70,15 @@ def test_production_requires_explicit_cors_and_admin_key() -> None:
         admin_api_key="valid-production-admin-key",
     )
     assert valid_prod.app_env == "production"
+
+
+def test_gemini_and_telegram_settings_parsing() -> None:
+    s = Settings(
+        _env_file=None,
+        gemini_model="  gemini-2.5-flash  ",
+        telegram_allowed_user_ids="111, 222,333",
+        telegram_demo_tenant_id="0501664a-dca2-4e2f-87fc-79260ebcf4c0",
+    )
+    assert s.gemini_model == "gemini-2.5-flash"
+    assert s.telegram_allowed_user_ids == [111, 222, 333]
+    assert str(s.telegram_demo_tenant_id) == "0501664a-dca2-4e2f-87fc-79260ebcf4c0"

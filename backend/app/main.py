@@ -47,7 +47,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             extra={
                 "environment": cfg.app_env,
                 "database_configured": cfg.database_url is not None,
-                "redis_configured": cfg.effective_broker_url is not None,
             },
         )
         yield

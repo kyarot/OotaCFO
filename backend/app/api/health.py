@@ -9,7 +9,6 @@ from fastapi.responses import JSONResponse
 
 from app.config import Settings, get_settings
 from app.database.connection import check_database_health
-from app.tasks.celery_app import check_redis_health
 
 router = APIRouter(prefix="/health", tags=["health"])
 
@@ -30,25 +29,23 @@ def readiness(request: Request) -> JSONResponse:
     """Report real dependency configuration and live connectivity status.
 
     Never marks an external service healthy solely because an env var exists:
-    - database and redis are actively probed when configured.
+    - database is actively probed with SELECT 1 when configured.
     - supabase, gemini, telegram, and admin_auth report configuration presence only.
-    Returns HTTP 200 only when core dependencies (database and redis) are healthy;
+    Returns HTTP 200 when the PostgreSQL database is configured and healthy;
     otherwise returns HTTP 503 with detailed dependency status.
     """
     settings: Settings = getattr(request.app.state, "settings", None) or get_settings()
     engine = getattr(request.app.state, "db_engine", None)
 
     db_status = check_database_health(settings, engine=engine)
-    redis_status = check_redis_health(settings)
 
     dependencies: dict[str, Any] = {
         "database": db_status,
-        "redis": redis_status,
         "supabase_storage": {
             "configured": bool(settings.supabase_url and settings.supabase_secret_key),
         },
         "gemini": {
-            "configured": settings.gemini_api_key is not None,
+            "configured": bool(settings.gemini_api_key is not None and settings.gemini_model),
         },
         "telegram": {
             "configured": settings.telegram_bot_token is not None,
@@ -58,8 +55,8 @@ def readiness(request: Request) -> JSONResponse:
         },
     }
 
-    core_healthy = db_status["status"] == "healthy" and redis_status["status"] == "healthy"
-    any_unhealthy = db_status["status"] == "unhealthy" or redis_status["status"] == "unhealthy"
+    core_healthy = db_status["status"] == "healthy"
+    any_unhealthy = db_status["status"] == "unhealthy"
 
     overall_status = "ready" if core_healthy else ("unhealthy" if any_unhealthy else "not_ready")
     http_status = (

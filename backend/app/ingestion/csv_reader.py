@@ -51,6 +51,18 @@ def read_csv_dataset(
     headers = [h for h in raw_headers if h]
     if not headers:
         raise FileValidationError(f"CSV '{filename}' contains an empty header row.", code="invalid_csv_header")
+    seen_headers: set[str] = set()
+    dup_headers: list[str] = []
+    for h in headers:
+        if h in seen_headers and h not in dup_headers:
+            dup_headers.append(h)
+        seen_headers.add(h)
+    if dup_headers:
+        raise FileValidationError(
+            f"CSV '{filename}' contains duplicate column headers: {dup_headers}.",
+            code="duplicate_csv_header",
+            details={"filename": filename, "duplicate_headers": dup_headers},
+        )
 
     if explicit_dataset is not None:
         kind = explicit_dataset
