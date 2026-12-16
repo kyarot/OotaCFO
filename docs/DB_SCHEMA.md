@@ -60,7 +60,7 @@ erDiagram
    - Runtime queries use `tenant_session(session_factory, tenant_id)` / `set_tenant_context(session, tenant_id)`, which validates `tenant_id` as a strict `uuid.UUID` from authenticated backend context and executes parameterized `SELECT set_config('app.current_tenant_id', :tenant_id, true)` (`is_local = true`).
    - `create_db_engine()` attaches a SQLAlchemy `reset` pool listener executing `SELECT set_config('app.current_tenant_id', '', false)` on PostgreSQL connection return so tenant state cannot leak across pooled connections.
 5. **Least-Privilege Runtime Role (`backend/scripts/provision_runtime_role.sql`):**
-   - FastAPI and Celery connect as `oota_app_role` (`LOGIN`, `NOBYPASSRLS`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOINHERIT`, no DB ownership, no `CREATE` on `public`, no access to `alembic_version`).
+   - FastAPI backend runtime connects as `oota_app_role` (`LOGIN`, `NOBYPASSRLS`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOINHERIT`, no DB ownership, no `CREATE` on `public`, no access to `alembic_version`).
    - Alembic migrations run separately via `DATABASE_MIGRATION_URL` (schema owner role `postgres.nysuajsyjuevwmchcvbg`).
 6. **Supabase `eu-west-1` Connectivity Recommendation (Empirically Verified):**
    - **Session Pooler (`aws-0-eu-west-1.pooler.supabase.com:5432`):** Resolves to IPv4 (`AF_INET`) and TCP connects cleanly; supports Psycopg 3 prepared statements, `set_config(..., true)`, and Alembic DDL locks. **Recommended for both `DATABASE_URL` and `DATABASE_MIGRATION_URL`.**
