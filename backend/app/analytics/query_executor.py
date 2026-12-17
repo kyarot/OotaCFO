@@ -26,6 +26,7 @@ from app.models import (
     Outlet,
     PettyCashTransaction,
     PurchaseInvoice,
+    RawImportRow,
     Vendor,
 )
 
@@ -175,6 +176,44 @@ def _coverage_for_table(
 
 def _month_label(y: Any, m: Any) -> str:
     return f"{int(y):04d}-{int(m):02d}"
+
+
+def _build_audit_trail(
+    session: Session,
+    tenant_id: uuid.UUID,
+    *,
+    spec: MetricDefinition,
+    date_column: str,
+    filters: QueryFilters,
+    matched_rows: int,
+    raw_row_ids: list[uuid.UUID] | None = None,
+) -> dict[str, Any]:
+    """Build deterministic audit-proof metadata including methodology and sample spreadsheet row lineage."""
+    sample_lineage: list[dict[str, Any]] = []
+    unique_ids = list(dict.fromkeys([rid for rid in (raw_row_ids or []) if rid is not None]))[:5]
+    if unique_ids:
+        rows = session.execute(
+            select(RawImportRow.source_sheet, RawImportRow.source_row_number)
+            .where(
+                RawImportRow.tenant_id == tenant_id,
+                RawImportRow.id.in_(unique_ids),
+            )
+            .order_by(RawImportRow.source_sheet.asc(), RawImportRow.source_row_number.asc())
+        ).all()
+        sample_lineage = [
+            {"source_sheet": str(r[0]), "source_row_number": _to_int(r[1])}
+            for r in rows
+        ]
+    return {
+        "metric_id": spec.metric_id,
+        "display_name": spec.display_name,
+        "methodology": spec.methodology,
+        "date_column": date_column,
+        "applied_filters": filters.model_dump(mode="json", exclude_none=True),
+        "source_tables": list(spec.source_tables),
+        "matched_rows": matched_rows,
+        "sample_lineage": sample_lineage,
+    }
 
 
 def _empty_result(spec: MetricDefinition, cov: DataCoverage) -> MetricExecutionResult:
@@ -471,7 +510,11 @@ def _execute_daily_sales_metric(
         if matched_min_dt and matched_max_dt
         else None
     )
+    sample_raw_ids = list(
+        session.scalars(select(DailySale.raw_import_row_id).where(where_clause).limit(5)).all()
+    )
     metadata = {
+        "domain": "sales",
         "metric_id": spec.metric_id,
         "reporting_period": reporting_period,
         "numerator": format_inr(non_cat_net_s) if is_default_aov else format_inr(net_s),
@@ -480,6 +523,15 @@ def _execute_daily_sales_metric(
         "excluded_channels": ["Catering"] if exclude_catering_filter else [],
         "source_datasets": list(spec.source_tables),
         "caveats": list(spec.assumptions),
+        "audit_trail": _build_audit_trail(
+            session,
+            tenant_id,
+            spec=spec,
+            date_column="sale_date",
+            filters=filters,
+            matched_rows=matched_rows,
+            raw_row_ids=sample_raw_ids,
+        ),
     }
 
     return MetricExecutionResult(
@@ -774,6 +826,15 @@ def _execute_aggregator_metric(
             for ocode, ob in sorted(by_outlet.items(), key=lambda kv: kv[1]["outlet_name"])
         ],
         "exception_settlements": exception_settlements,
+        "audit_trail": _build_audit_trail(
+            session,
+            tenant_id,
+            spec=spec,
+            date_column=resolved_date_basis,
+            filters=filters,
+            matched_rows=len(settlements),
+            raw_row_ids=[s.raw_import_row_id for s in settlements[:5]],
+        ),
     }
 
     return MetricExecutionResult(
@@ -1097,6 +1158,15 @@ def _execute_vendor_metric(
         "hypothetical_actions": [],
         "source_datasets": list(spec.source_tables),
         "caveats": assumptions,
+        "audit_trail": _build_audit_trail(
+            session,
+            tenant_id,
+            spec=spec,
+            date_column="invoice_date (overdue vs due_date)",
+            filters=filters,
+            matched_rows=len(joined),
+            raw_row_ids=[inv.raw_import_row_id for inv, _, _ in joined[:5]],
+        ),
     }
 
     return MetricExecutionResult(
@@ -1183,6 +1253,18 @@ def _execute_catering_metric(
         rows=rows_out,
         coverage=[cov],
         assumptions=list(spec.assumptions),
+        metadata={
+            "domain": "catering",
+            "audit_trail": _build_audit_trail(
+                session,
+                tenant_id,
+                spec=spec,
+                date_column="invoice_date",
+                filters=filters,
+                matched_rows=len(invs),
+                raw_row_ids=[i.raw_import_row_id for i in invs[:5]],
+            ),
+        },
     )
 
 
@@ -1434,6 +1516,18 @@ def _execute_bank_or_cash_metric(
         rows=rows_out,
         coverage=[cov],
         assumptions=list(spec.assumptions),
+        metadata={
+            "domain": "banking",
+            "audit_trail": _build_audit_trail(
+                session,
+                tenant_id,
+                spec=spec,
+                date_column="txn_date",
+                filters=filters,
+                matched_rows=len(txns),
+                raw_row_ids=[t.raw_import_row_id for t in txns[:5]],
+            ),
+        },
     )
 
 

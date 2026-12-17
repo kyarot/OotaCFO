@@ -150,3 +150,124 @@ class TelegramBotClient:
             timeout=15.0,
             retries=1,
         )
+
+    @staticmethod
+    def _resolve_audio_mime_type(file_path: str, content_type: str | None = None) -> str:
+        """Map a Telegram file path or HTTP Content-Type header to a valid audio/* MIME type."""
+        ext_map = {
+            ".oga": "audio/ogg",
+            ".ogg": "audio/ogg",
+            ".opus": "audio/ogg",
+            ".mp3": "audio/mpeg",
+            ".mpeg": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".m4a": "audio/mp4",
+            ".mp4": "audio/mp4",
+            ".aac": "audio/aac",
+            ".flac": "audio/flac",
+            ".webm": "audio/webm",
+        }
+        lower_path = file_path.strip().lower()
+        for ext, mime in ext_map.items():
+            if lower_path.endswith(ext):
+                return mime
+        if content_type:
+            ct_base = content_type.split(";", 1)[0].strip().lower()
+            if ct_base.startswith("audio/"):
+                return ct_base
+        return "audio/ogg"
+
+    def get_file_bytes(
+        self,
+        file_id: str,
+        *,
+        max_bytes: int = 10 * 1024 * 1024,
+    ) -> tuple[bytes, str]:
+        """Download a Telegram voice/audio file and return (bytes, resolved_audio_mime_type)."""
+        token = self._require_token()
+        info_resp = self._call_method("getFile", payload={"file_id": file_id}, timeout=15.0, retries=1)
+        file_obj = info_resp.get("result") or {}
+        file_path = str(file_obj.get("file_path") or "").strip()
+        file_size = int(file_obj.get("file_size") or 0)
+        if not file_path:
+            raise ExternalServiceError("Telegram getFile returned no file_path.")
+        if file_size > max_bytes:
+            raise ExternalServiceError(
+                f"Voice/audio file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB)."
+            )
+
+        download_url = f"{TELEGRAM_API_BASE}/file/bot{token}/{file_path.lstrip('/')}"
+        own_client = self._injected_client is None
+        client = self._injected_client or httpx.Client(timeout=30.0)
+        try:
+            resp = client.get(download_url, timeout=30.0)
+            if resp.status_code >= 400:
+                raise ExternalServiceError(
+                    f"Telegram file download failed (HTTP {resp.status_code}).",
+                    details={"status_code": resp.status_code},
+                )
+            content = resp.content
+            if len(content) > max_bytes:
+                raise ExternalServiceError(
+                    f"Voice/audio file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB)."
+                )
+            if not content:
+                raise ExternalServiceError("Telegram voice/audio file was empty.")
+            resolved_mime = self._resolve_audio_mime_type(file_path, resp.headers.get("content-type"))
+            return content, resolved_mime
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            raise ExternalServiceError(
+                f"Telegram file download network error ({type(exc).__name__})."
+            ) from exc
+        finally:
+            if own_client:
+                client.close()
+
+    def send_document(
+        self,
+        chat_id: int,
+        filename: str,
+        document_bytes: bytes,
+        *,
+        caption: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload and send a PDF or document attachment to a Telegram chat."""
+        token = self._require_token()
+        url = f"{TELEGRAM_API_BASE}/bot{token}/sendDocument"
+        data_fields: dict[str, str] = {"chat_id": str(chat_id)}
+        if caption:
+            data_fields["caption"] = caption[:1024]
+
+        own_client = self._injected_client is None
+        client = self._injected_client or httpx.Client(timeout=30.0)
+        try:
+            for attempt in range(2):
+                try:
+                    resp = client.post(
+                        url,
+                        data=data_fields,
+                        files={"document": (filename, document_bytes, "application/pdf")},
+                        timeout=30.0,
+                    )
+                    if resp.status_code >= 500 and attempt == 0:
+                        time.sleep(0.5)
+                        continue
+                    parsed = resp.json() if resp.content else {}
+                    if resp.status_code >= 400 or not parsed.get("ok"):
+                        desc = str(parsed.get("description") or f"HTTP {resp.status_code}")
+                        raise ExternalServiceError(
+                            f"Telegram sendDocument failed: {desc}",
+                            details={"method": "sendDocument", "status_code": resp.status_code},
+                        )
+                    return parsed
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    if attempt == 0:
+                        time.sleep(0.5)
+                        continue
+                    raise ExternalServiceError(
+                        f"Telegram sendDocument network error ({type(exc).__name__})."
+                    ) from exc
+            raise ExternalServiceError("Telegram sendDocument failed.")
+        finally:
+            if own_client:
+                client.close()

@@ -509,7 +509,7 @@ def test_runtime_role_sql_and_alembic_composite_fks(monkeypatch) -> None:
     get_settings.cache_clear()
 
     assert upgrade_sql.count("FOREIGN KEY(tenant_id,") == 36
-    assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 20
+    assert upgrade_sql.count("ENABLE ROW LEVEL SECURITY") == 21
     assert "REFERENCES vendors (tenant_id, id)" in upgrade_sql
     assert "REFERENCES cost_centers (tenant_id, id)" in upgrade_sql
     assert "REFERENCES purchase_invoices (tenant_id, id)" in upgrade_sql

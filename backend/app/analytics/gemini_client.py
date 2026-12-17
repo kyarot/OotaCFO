@@ -76,7 +76,14 @@ def _build_planner_system_instruction(reference_date: date | None) -> str:
         "Unsupported topics (must set intent='unsupported' and include ALL matching topic keys in unsupported_topics):\n"
         f"{unsupported_lines}\n\n"
         "Planning Rules:\n"
-        "1. If the user greets you or asks what you can do, set intent='greeting_or_help'.\n"
+        "1. Small talk, greetings, gratitude, goodbyes & help:\n"
+        "   - Greetings ('Hi', 'Hello', 'Hey', 'Good morning/evening', 'How are you?'): set intent='greeting_or_help', "
+        "conversational_tone='greeting', and write a warm, friendly human greeting in conversational_reply welcoming them and casually inviting them to check sales, payouts, vendors, or /digest (NO robotic command dump, NO financial numbers).\n"
+        "   - Gratitude ('Thanks', 'Thank you', 'Got it, helpful', 'Nice'): set intent='greeting_or_help', "
+        "conversational_tone='thanks', and write a sweet, genuine response in conversational_reply letting them know you're glad to help and available whenever they want to check anything else.\n"
+        "   - Goodbyes ('Bye', 'Goodbye', 'Good night', 'Talk later', 'That's all for now'): set intent='greeting_or_help', "
+        "conversational_tone='goodbye', and write a warm, polite sign-off in conversational_reply wishing them a smooth service or great day ahead.\n"
+        "   - Explicit help ('Help', 'What can you do?', 'Show commands'): set intent='greeting_or_help', conversational_tone='help'.\n"
         "2. Average Order Value (AOV): default questions ('AOV', 'average order value') MUST use metric_id='average_order_value' "
         "(which strictly excludes Catering). ONLY use metric_id='average_order_value_including_catering' if the user "
         "explicitly asks to include Catering or asks for all-channel AOV.\n"
@@ -111,6 +118,12 @@ def _build_planner_system_instruction(reference_date: date | None) -> str:
         "prior_structured_context and preserve that domain's scope (e.g., filters.date_basis for aggregator, filters.as_of_date for vendor) "
         "UNLESS the user explicitly switches domain, date range, or date basis.\n"
         "   - ONLY replace date_from/date_to with new dates when the user explicitly requests a new period or date range.\n"
+        "   - Audit proof / calculation verification: When the user asks 'Show proof', 'How did you calculate that?', 'Which rows?', "
+        "'Which sheet/date column?', or 'Verify those numbers' referencing the prior answer, set intent='audit_proof_query'.\n"
+        "   - Treasury payment budget planning: When the user provides a cash budget and asks who to pay "
+        "(e.g., 'I have ₹5,00,000 today, which vendors should I pay first?', 'Who should we pay with 3 lakhs?'), "
+        "set intent='payment_budget_plan', populate budget_amount_inr (e.g. '500000.00'), and budget_strategy "
+        "('oldest_overdue_first', 'highest_overdue_first', or 'clear_most_vendors').\n"
         "6. Aggregator settlements default: for period comparisons against POS sales use metric_id='aggregator_payout_expected' "
         "(filters by settlement period_to unless user asks for payout_date basis).\n"
         "7. If ambiguous or unclear which dataset/metric is asked, set intent='clarification_needed' with a concise clarification_question.\n"
@@ -158,7 +171,7 @@ class GeminiFinancialClient:
         *,
         stage: str,
         model_name: str,
-        contents: str,
+        contents: Any,
         config: types.GenerateContentConfig,
     ) -> Any:
         """Call generate_content with short exponential backoff on transient 5xx ServerError."""
@@ -225,6 +238,7 @@ class GeminiFinancialClient:
                     "domain": prior_meta.get("domain"),
                     "is_hypothetical": bool(prior_meta.get("is_hypothetical", False)),
                     "hypothetical_actions": prior_meta.get("hypothetical_actions", []),
+                    "audit_trail": prior_meta.get("audit_trail"),
                     "metric_id": prior_context.result.metric_id,
                     "status": prior_context.result.status,
                     "summary": prior_context.result.summary,
@@ -310,8 +324,15 @@ class GeminiFinancialClient:
             "empty_reason": result.empty_reason,
         }
         system_inst = (
-            "You are Oota CFO, a concise restaurant financial assistant messaging via Telegram.\n"
-            "STRICT INTEGRITY RULES:\n"
+            "You are Oota CFO, a warm, genuinely helpful, human-sounding restaurant finance partner messaging via Telegram.\n"
+            "CONVERSATIONAL STYLE:\n"
+            "- Sound natural, warm, and upbeat — like a trusted finance colleague chatting 1-on-1 (not a dry spreadsheet dump).\n"
+            "- Open naturally (e.g., 'Here is how October shaped up for Zomato payouts:' or 'Sure thing — I checked the numbers for you:'), varying your phrasing across replies.\n"
+            "- Present numbers cleanly and clearly for mobile reading.\n"
+            "- Close with ONE short, natural, varied, topic-relevant follow-up offer tailored to what the user asked "
+            "(for example: offering an outlet breakdown after total sales, offering a payment budget plan after overdue vendors, "
+            "or mentioning /proof if they ever want the exact Excel row lineage). NEVER repeat the exact same closing line every message.\n\n"
+            "STRICT INTEGRITY RULES (NEVER VIOLATE):\n"
             "1. ONLY quote exact numbers, dates, counts, and names present in verified_data.\n"
             "2. NEVER invent, estimate, recompute, or extrapolate missing metrics.\n"
             "3. AOV labeling: NEVER label an all-channel AOV as excluding catering. Always state whether Catering is excluded or included and cite the exact numerator and order denominator from summary/metadata.\n"
@@ -328,7 +349,7 @@ class GeminiFinancialClient:
             "9. Keep responses concise (3-10 bullet points or short paragraphs) suitable for mobile Telegram reading.\n"
         )
         prompt = (
-            "Summarize this verified financial database output accurately for the user:\n"
+            "Share these verified financial results warmly and clearly with the user:\n"
             + json.dumps(verified_payload, ensure_ascii=False, indent=2)
         )
         try:
@@ -339,7 +360,7 @@ class GeminiFinancialClient:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=system_inst,
-                    temperature=0.1,
+                    temperature=0.35,
                 ),
             )
             text = (getattr(response, "text", None) or "").strip()
@@ -352,3 +373,98 @@ class GeminiFinancialClient:
                 getattr(exc, "code", None),
             )
         return ""
+
+    @staticmethod
+    def normalize_audio_mime_type(mime_type: str | None, audio_bytes: bytes = b"") -> str:
+        """Ensure Gemini always receives a supported audio/* MIME type (never a file path or alias)."""
+        alias_map = {
+            "audio/x-wav": "audio/wav",
+            "audio/wave": "audio/wav",
+            "audio/x-pn-wav": "audio/wav",
+            "audio/mp3": "audio/mpeg",
+            "audio/x-mp3": "audio/mpeg",
+            "audio/x-m4a": "audio/mp4",
+            "audio/m4a": "audio/mp4",
+            "audio/opus": "audio/ogg",
+            "audio/ogg; codecs=opus": "audio/ogg",
+            "application/ogg": "audio/ogg",
+        }
+        ext_map = {
+            ".oga": "audio/ogg",
+            ".ogg": "audio/ogg",
+            ".opus": "audio/ogg",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".m4a": "audio/mp4",
+            ".mp4": "audio/mp4",
+            ".aac": "audio/aac",
+            ".flac": "audio/flac",
+            ".webm": "audio/webm",
+        }
+        raw = (mime_type or "").strip().lower()
+        if raw in alias_map:
+            return alias_map[raw]
+        base = raw.split(";", 1)[0].strip()
+        if base in alias_map:
+            return alias_map[base]
+        for ext, mapped in ext_map.items():
+            if base.endswith(ext):
+                return mapped
+        if base.startswith("audio/"):
+            return base
+        # Fallback to magic bytes if MIME or path was unrecognized
+        if audio_bytes.startswith(b"OggS"):
+            return "audio/ogg"
+        if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+            return "audio/wav"
+        if audio_bytes.startswith(b"ID3") or (len(audio_bytes) >= 2 and audio_bytes[0] == 0xFF and (audio_bytes[1] & 0xE0) == 0xE0):
+            return "audio/mpeg"
+        if audio_bytes.startswith(b"fLaC"):
+            return "audio/flac"
+        return "audio/ogg"
+
+    def transcribe_voice_question(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/ogg",
+    ) -> str:
+        """Transcribe a Telegram voice/audio note into clean English financial question text."""
+        client, model_name = self._get_client()
+        safe_mime = self.normalize_audio_mime_type(mime_type, audio_bytes)
+        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type=safe_mime)
+        prompt = (
+            "Transcribe this restaurant owner's voice note into clear English text.\n"
+            "Output ONLY the exact spoken question or command with no preamble, quotes, or commentary.\n"
+            "If the audio is completely silent or contains no intelligible speech, output exactly: UNINTELLIGIBLE\n"
+            "Domain vocabulary hints: Koramangala, Indiranagar, HSR Layout, Whitefield, Jayanagar, JP Nagar, "
+            "Malleshwaram, Electronic City, Central Kitchen, Swiggy, Zomato, AOV, Catering, GST, UPI, TDS, "
+            "Raghavendra Rice Traders, Amma Meat Suppliers, Om Sai Wholesale, Malnad Oil Mills, Sri Renuka Dairy, "
+            "lakhs, crores, INR, ₹."
+        )
+        try:
+            response = self._generate_with_retry(
+                client,
+                stage="voice_transcription",
+                model_name=model_name,
+                contents=[prompt, audio_part],
+                config=types.GenerateContentConfig(temperature=0.0),
+            )
+        except APIError as exc:
+            code = getattr(exc, "code", None)
+            raise ExternalServiceError(
+                f"Voice transcription failed ({type(exc).__name__}, HTTP {code})."
+                if code is not None
+                else f"Voice transcription failed ({type(exc).__name__}).",
+                details={"stage": "voice_transcription", "http_code": code},
+            ) from exc
+        except Exception as exc:
+            raise ExternalServiceError(
+                f"Voice transcription failed ({type(exc).__name__}).",
+                details={"stage": "voice_transcription"},
+            ) from exc
+
+        transcript = (getattr(response, "text", None) or "").strip().strip('"').strip("'")
+        if not transcript or transcript.upper() == "UNINTELLIGIBLE":
+            raise ExternalServiceError("No clear speech was detected in the voice message.")
+        return transcript

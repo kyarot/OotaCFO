@@ -65,6 +65,7 @@ EXPECTED_TABLES = {
     "financial_account_balance_snapshots",
     "reconciliation_runs",
     "reconciliation_matches",
+    "conversation_sessions",
 }
 
 

@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     gemini_model: str | None = None
     telegram_bot_token: SecretStr | None = None
     telegram_bot_username: str | None = None
+    telegram_allow_all_users: bool = False
     telegram_allowed_user_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
     telegram_demo_tenant_id: uuid.UUID | None = None
     telegram_webhook_secret: SecretStr | None = None

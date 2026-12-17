@@ -142,6 +142,13 @@ def render_deterministic_reply(
         ("remaining_total_not_yet_due_inr", "Remaining Total Not Yet Due Payables"),
         ("highest_remaining_overdue_vendor", "Highest Remaining Overdue Vendor"),
         ("highest_remaining_overdue_amount_inr", "Highest Remaining Overdue Amount"),
+        ("payment_budget_inr", "Available Treasury Payment Budget"),
+        ("budget_strategy", "Prioritization Strategy"),
+        ("budget_allocated_inr", "Planned Hypothetical Payout Total"),
+        ("budget_unspent_inr", "Unspent Budget Remaining"),
+        ("vendors_cleared_fully_count", "Vendors Fully Cleared (Overdue)"),
+        ("closing_bank_balance_before_inr", "Latest Closing Bank Balance"),
+        ("projected_bank_balance_after_inr", "Projected Post-Payment Bank Balance"),
         ("remaining_total_gap_inr", "Remaining Total Settlement Gap"),
         ("remaining_short_payment_inr", "Remaining Short Payment"),
         ("remaining_overdue_payout_inr", "Remaining Overdue Payout"),
@@ -227,7 +234,13 @@ def render_deterministic_reply(
     if result.rows:
         lines.append("\nBreakdown:")
         for row in result.rows[:15]:
-            if "vendor_id" in row and "remaining_overdue_inr" in row:
+            if "vendor_id" in row and "planned_payment_inr" in row:
+                lines.append(
+                    f"• {row['vendor_name']} ({row['vendor_id']}): Pay {row['planned_payment_inr']} "
+                    f"({row['clearance_status']} | Overdue before {row['overdue_before_inr']} -> after {row['overdue_after_inr']} | "
+                    f"Oldest overdue: {row['oldest_overdue_days']} day(s))"
+                )
+            elif "vendor_id" in row and "remaining_overdue_inr" in row:
                 lines.append(
                     f"• {row['vendor_name']} ({row['vendor_id']}): "
                     f"Overdue {row['remaining_overdue_inr']} | Outstanding {row['remaining_outstanding_inr']} | "
@@ -1345,6 +1358,275 @@ def _execute_hypothetical_followup(
     return _execute_aggregator_hypothetical_followup(question, plan, prior_context)
 
 
+def _extract_budget_inr(plan: FinancialQueryPlan, question: str) -> Decimal | None:
+    """Parse explicit budget INR value from budget_amount_inr or natural-language lakhs/crores text."""
+    direct = _parse_decimal_str(plan.budget_amount_inr)
+    if direct is not None and direct > Decimal("0.00"):
+        return direct
+    q_low = question.lower().replace(",", "")
+    m_lakh = re.search(r"(\d+(?:\.\d+)?)\s*(?:lakh|lakhs|lac|lacs)\b", q_low)
+    if m_lakh:
+        return (Decimal(m_lakh.group(1)) * Decimal("100000")).quantize(Decimal("0.01"))
+    m_cr = re.search(r"(\d+(?:\.\d+)?)\s*(?:crore|crores|cr)\b", q_low)
+    if m_cr:
+        return (Decimal(m_cr.group(1)) * Decimal("10000000")).quantize(Decimal("0.01"))
+    m_num = re.search(r"(?:₹|rs\.?|inr)?\s*(\d{4,12}(?:\.\d{1,2})?)", q_low)
+    if m_num:
+        return Decimal(m_num.group(1)).quantize(Decimal("0.01"))
+    return None
+
+
+def _execute_payment_budget_plan(
+    question: str,
+    plan: FinancialQueryPlan,
+    prior_context: PriorQueryContext | None,
+    *,
+    session_factory: sessionmaker[Session],
+    tenant_id: uuid.UUID,
+) -> tuple[MetricExecutionResult | None, str | None]:
+    """Deterministically prioritize overdue vendor payouts within an explicit INR treasury budget."""
+    budget = _extract_budget_inr(plan, question)
+    if budget is None or budget <= Decimal("0.00"):
+        return (
+            None,
+            "Please specify a valid positive payment budget in INR (for example, 'I have ₹5,00,000 today—who should I pay?').",
+        )
+
+    prior_meta = (prior_context.result.metadata or {}) if prior_context else {}
+    as_of_dt = (
+        plan.filters.as_of_date
+        or (_parse_iso_date(prior_meta.get("as_of_date")) if prior_meta.get("domain") == "vendor" else None)
+    )
+
+    with tenant_session(session_factory, tenant_id) as sess:
+        baseline = resolve_vendor_portfolio_baseline(
+            sess,
+            tenant_id=tenant_id,
+            as_of_date=as_of_dt,
+            date_from=plan.filters.date_from,
+            date_to=plan.filters.date_to,
+        )
+        bank_plan = FinancialQueryPlan(intent="metric_query", metric_id="bank_closing_balance")
+        bank_res = execute_metric_plan(sess, tenant_id=tenant_id, plan=bank_plan)
+
+    if baseline.status != "ok" or not baseline.metadata.get("vendor_breakdown"):
+        return (
+            None,
+            "No committed vendor payables exist in the database to build a payment plan yet.",
+        )
+
+    portfolio_totals = dict(baseline.metadata["portfolio_totals"])
+    all_vendors = [dict(v) for v in baseline.metadata["vendor_breakdown"]]
+    effective_as_of = str(baseline.metadata.get("as_of_date") or "2026-11-30")
+    port_out = Decimal(portfolio_totals["total_outstanding_raw"])
+    port_ovd = Decimal(portfolio_totals["total_overdue_raw"])
+    port_nyd = Decimal(portfolio_totals.get("total_not_yet_due_raw") or max(Decimal("0.00"), port_out - port_ovd))
+
+    closing_bank_raw = _parse_decimal_str(str(bank_res.summary.get("closing_bank_balance_inr") or "")) if bank_res.status == "ok" else None
+
+    overdue_candidates = [v for v in all_vendors if Decimal(v["overdue_raw"]) > Decimal("0.00")]
+    if not overdue_candidates:
+        return (
+            None,
+            f"All vendors have ₹0.00 overdue as of {effective_as_of}. No overdue payments are required.",
+        )
+
+    strategy = plan.budget_strategy
+    if strategy == "highest_overdue_first":
+        overdue_candidates.sort(
+            key=lambda x: (Decimal(x["overdue_raw"]), int(x.get("oldest_overdue_days") or 0), Decimal(x["outstanding_raw"])),
+            reverse=True,
+        )
+    elif strategy == "clear_most_vendors":
+        overdue_candidates.sort(
+            key=lambda x: (Decimal(x["overdue_raw"]), -int(x.get("oldest_overdue_days") or 0)),
+        )
+    else:
+        overdue_candidates.sort(
+            key=lambda x: (int(x.get("oldest_overdue_days") or 0), Decimal(x["overdue_raw"]), Decimal(x["outstanding_raw"])),
+            reverse=True,
+        )
+
+    remaining_budget = budget
+    allocated_by_id: dict[str, Decimal] = {}
+    planned_rows: list[dict[str, Any]] = []
+    actions_log: list[dict[str, Any]] = []
+    vendors_cleared = 0
+
+    for idx, v in enumerate(overdue_candidates, start=1):
+        if remaining_budget <= Decimal("0.00"):
+            break
+        v_ovd = Decimal(v["overdue_raw"])
+        pay_amt = min(remaining_budget, v_ovd).quantize(Decimal("0.01"))
+        if pay_amt <= Decimal("0.00"):
+            continue
+        remaining_budget = (remaining_budget - pay_amt).quantize(Decimal("0.01"))
+        allocated_by_id[v["vendor_id"]] = pay_amt
+        ovd_after = (v_ovd - pay_amt).quantize(Decimal("0.01"))
+        if ovd_after == Decimal("0.00"):
+            vendors_cleared += 1
+        planned_rows.append(
+            {
+                "vendor_id": v["vendor_id"],
+                "vendor_name": v["vendor_name"],
+                "planned_payment_inr": format_inr(pay_amt),
+                "overdue_before_inr": v["overdue_inr"],
+                "overdue_after_inr": format_inr(ovd_after),
+                "clearance_status": "Cleared overdue" if ovd_after == Decimal("0.00") else "Partial overdue payment",
+                "oldest_overdue_days": int(v.get("oldest_overdue_days") or 0),
+                "credit_terms_days": int(v.get("credit_days") or 0),
+            }
+        )
+        actions_log.append(
+            {
+                "step": idx,
+                "vendor_id": v["vendor_id"],
+                "vendor_name": v["vendor_name"],
+                "payment_scope": "overdue" if ovd_after == Decimal("0.00") else "custom",
+                "amount_raw": f"{pay_amt:.2f}",
+                "amount_inr": format_inr(pay_amt),
+                "overdue_reduced_raw": f"{pay_amt:.2f}",
+                "not_yet_due_reduced_raw": "0.00",
+            }
+        )
+
+    total_allocated = (budget - remaining_budget).quantize(Decimal("0.01"))
+    updated_vendors: list[dict[str, Any]] = []
+    for v in all_vendors:
+        v_copy = dict(v)
+        v_copy.setdefault("original_outstanding_raw", v_copy["outstanding_raw"])
+        v_copy.setdefault("original_overdue_raw", v_copy["overdue_raw"])
+        v_copy.setdefault("original_not_yet_due_raw", v_copy.get("not_yet_due_raw") or "0.00")
+        v_copy.setdefault("original_outstanding_inr", format_inr(v_copy["original_outstanding_raw"]))
+        v_copy.setdefault("original_overdue_inr", format_inr(v_copy["original_overdue_raw"]))
+        v_copy.setdefault("original_not_yet_due_inr", format_inr(v_copy["original_not_yet_due_raw"]))
+        paid_this = allocated_by_id.get(v_copy["vendor_id"], Decimal("0.00"))
+        if paid_this > Decimal("0.00"):
+            new_out = max(Decimal("0.00"), Decimal(v_copy["outstanding_raw"]) - paid_this).quantize(Decimal("0.01"))
+            new_ovd = max(Decimal("0.00"), Decimal(v_copy["overdue_raw"]) - paid_this).quantize(Decimal("0.01"))
+            v_copy["paid_raw"] = f"{(Decimal(v_copy['paid_raw']) + paid_this).quantize(Decimal('0.01')):.2f}"
+            v_copy["outstanding_raw"] = f"{new_out:.2f}"
+            v_copy["overdue_raw"] = f"{new_ovd:.2f}"
+            v_copy["outstanding_inr"] = format_inr(new_out)
+            v_copy["overdue_inr"] = format_inr(new_ovd)
+            v_copy["hypothetical_paid_raw"] = f"{paid_this:.2f}"
+            v_copy["hypothetical_paid_inr"] = format_inr(paid_this)
+        updated_vendors.append(v_copy)
+
+    new_port_out = max(Decimal("0.00"), (port_out - total_allocated).quantize(Decimal("0.01")))
+    new_port_ovd = max(Decimal("0.00"), (port_ovd - total_allocated).quantize(Decimal("0.01")))
+    remaining_overdue_vendors = sorted(
+        [v for v in updated_vendors if Decimal(v["overdue_raw"]) > Decimal("0.00")],
+        key=lambda x: (Decimal(x["overdue_raw"]), int(x.get("oldest_overdue_days") or 0)),
+        reverse=True,
+    )
+    highest = remaining_overdue_vendors[0] if remaining_overdue_vendors else None
+
+    summary: dict[str, Any] = {
+        "scenario_type": "HYPOTHETICAL TREASURY PAYMENT PLAN (read-only recommendation; no invoices paid or bank debits created)",
+        "reporting_scope": f"as_of_date={effective_as_of}",
+        "payment_budget_inr": format_inr(budget),
+        "budget_strategy": strategy.replace("_", " "),
+        "budget_allocated_inr": format_inr(total_allocated),
+        "budget_unspent_inr": format_inr(remaining_budget),
+        "vendors_cleared_fully_count": vendors_cleared,
+        "baseline_total_overdue_inr": format_inr(port_ovd),
+        "remaining_total_outstanding_inr": format_inr(new_port_out),
+        "remaining_total_overdue_inr": format_inr(new_port_ovd),
+        "highest_remaining_overdue_vendor": f"{highest['vendor_name']} ({highest['vendor_id']})" if highest else "None",
+        "highest_remaining_overdue_amount_inr": highest["overdue_inr"] if highest else "₹0.00",
+    }
+    if closing_bank_raw is not None:
+        summary["closing_bank_balance_before_inr"] = format_inr(closing_bank_raw)
+        summary["projected_bank_balance_after_inr"] = format_inr(closing_bank_raw - total_allocated)
+
+    assumptions = [
+        "Hypothetical treasury recommendation only: no payments have been executed and database balances remain unchanged.",
+        f"Prioritized overdue invoices strictly by {strategy.replace('_', ' ')} as of {effective_as_of}.",
+    ]
+    if closing_bank_raw is not None and total_allocated > closing_bank_raw:
+        assumptions.append(
+            f"Warning: Planned payout ({format_inr(total_allocated)}) exceeds latest closing bank balance ({format_inr(closing_bank_raw)})."
+        )
+
+    plan_result = MetricExecutionResult(
+        metric_id="hypothetical_treasury_payment_plan",
+        display_name="Hypothetical Vendor Payment Priority Plan",
+        status="ok",
+        summary=summary,
+        rows=planned_rows[:20],
+        coverage=list(baseline.coverage),
+        assumptions=assumptions,
+        metadata={
+            "domain": "vendor",
+            "is_hypothetical": True,
+            "as_of_date": effective_as_of,
+            "date_from": plan.filters.date_from.isoformat() if plan.filters.date_from else None,
+            "date_to": plan.filters.date_to.isoformat() if plan.filters.date_to else None,
+            "portfolio_totals": {
+                "total_invoiced_raw": portfolio_totals.get("total_invoiced_raw", "0.00"),
+                "total_paid_raw": f"{(Decimal(portfolio_totals.get('total_paid_raw', '0.00')) + total_allocated).quantize(Decimal('0.01')):.2f}",
+                "total_outstanding_raw": f"{new_port_out:.2f}",
+                "total_overdue_raw": f"{new_port_ovd:.2f}",
+                "total_not_yet_due_raw": f"{port_nyd:.2f}",
+                "total_outstanding_inr": format_inr(new_port_out),
+                "total_overdue_inr": format_inr(new_port_ovd),
+                "total_not_yet_due_inr": format_inr(port_nyd),
+            },
+            "vendor_breakdown": updated_vendors,
+            "hypothetical_actions": actions_log,
+            "audit_trail": baseline.metadata.get("audit_trail"),
+        },
+    )
+    return plan_result, None
+
+
+def build_audit_proof_text(prior_context: PriorQueryContext | None) -> str:
+    """Render deterministic formula, date basis, row count, and Excel lineage for the previous answer."""
+    if prior_context is None or prior_context.result.status != "ok":
+        return (
+            "*Audit Trail / Calculation Proof*\n"
+            "No completed financial calculation exists in this chat yet. "
+            "Ask a financial question first, then type /proof or 'Show proof'."
+        )
+
+    res = prior_context.result
+    meta = res.metadata or {}
+    audit = meta.get("audit_trail") or {}
+    lines = ["*Audit Trail & Calculation Proof*"]
+    lines.append(f"• *Metric:* `{audit.get('metric_id') or res.metric_id}` ({res.display_name})")
+    if audit.get("methodology"):
+        lines.append(f"• *Formula / Methodology:* `{audit['methodology']}`")
+    elif meta.get("is_hypothetical"):
+        lines.append("• *Methodology:* Deterministic Python Decimal arithmetic on prior validated baseline (read-only scenario)")
+    if audit.get("date_column"):
+        lines.append(f"• *Date Column Filtered:* `{audit['date_column']}`")
+    elif meta.get("date_basis"):
+        lines.append(f"• *Date Basis:* `{meta['date_basis']}`")
+    applied_filters = audit.get("applied_filters") or prior_context.plan.filters.model_dump(mode="json", exclude_none=True)
+    lines.append(f"• *Applied Filters:* `{applied_filters or 'None (full tenant scope)'}`")
+    if audit.get("source_tables"):
+        lines.append(f"• *PostgreSQL Tables:* {', '.join(f'`{t}`' for t in audit['source_tables'])}")
+    if audit.get("matched_rows") is not None:
+        lines.append(f"• *Matched Database Rows:* {audit['matched_rows']}")
+    if res.coverage:
+        cov = res.coverage[0]
+        if cov.min_date and cov.max_date:
+            lines.append(f"• *Table Date Coverage:* `{cov.table_name}` ({cov.min_date} to {cov.max_date}, {cov.total_rows_in_tenant} total tenant rows)")
+
+    lineage = audit.get("sample_lineage") or []
+    if lineage:
+        refs = ", ".join(f"{item['source_sheet']} row {item['source_row_number']}" for item in lineage[:5])
+        lines.append(f"• *Sample Source Sheet Lineage:* {refs}")
+
+    actions = meta.get("hypothetical_actions") or []
+    if actions:
+        act_txt = "; ".join(f"Step {a['step']}: {a['vendor_name']} ({a['amount_inr']})" for a in actions)
+        lines.append(f"• *Hypothetical Adjustments Applied:* {act_txt}")
+
+    return "\n".join(lines)
+
+
 def _plan_question_with_client(
     planner: FinancialAIClient,
     question: str,
@@ -1365,16 +1647,113 @@ def _plan_question_with_client(
 
 def help_message_text() -> str:
     return (
-        "*Oota CFO — Financial Assistant*\n"
-        "Ask questions grounded directly in your committed restaurant financials:\n"
+        "*Hey there! I'm Oota CFO — your restaurant finance partner.*\n"
+        "You can chat with me by text or voice note anytime, and every number comes straight from your verified books:\n"
         "• How much did Zomato or Swiggy pay us in October?\n"
         "• Which vendors have outstanding or overdue payments?\n"
         "• Which outlet performed best last month?\n"
         "• What was our average order value (AOV) in October and November?\n"
-        "• Compare aggregator payouts against POS sales.\n"
-        "• What happens to bank balance if we pay all overdue vendors?\n\n"
-        "Commands: /start, /help, /status, /reset"
+        "• I have ₹5,00,000 today — which vendors should I pay first?\n"
+        "• Compare aggregator payouts against POS sales.\n\n"
+        "Handy shortcuts: /digest (daily brief), /report [YYYY-MM] (PDF board pack), /proof (row-level audit trail), /status, /reset\n\n"
+        "What would you like to look into first?"
     )
+
+
+_GREETING_REPLIES: tuple[str, ...] = (
+    "Hey! Hope service is going smoothly today 😊 Whenever you're ready, ask me anything about sales, Swiggy/Zomato payouts, vendor bills, or type /digest for a quick pulse check.",
+    "Hello! Great to see you here 👋 Want to check how an outlet performed, review overdue vendors, or pull a quick /digest?",
+    "Hi there! Ready whenever you are — feel free to type a question or drop a quick voice note about your restaurant numbers.",
+)
+
+_THANKS_REPLIES: tuple[str, ...] = (
+    "You're very welcome! Glad that helped 😊 Just ping me anytime if another question comes up.",
+    "Happy to help! Let me know if you'd like to dig into any other outlet, vendor, or payout numbers.",
+    "Anytime at all! Always here whenever you want to double-check the books or run a quick what-if check.",
+)
+
+_GOODBYE_REPLIES: tuple[str, ...] = (
+    "Goodbye! Wishing you a great, smooth service ahead 👋 Reach out anytime you need a hand with the numbers.",
+    "Take care and talk soon! Have a wonderful rest of your day 😊",
+    "See you later! Whenever you want to check sales, payables, or grab a PDF pack, I'll be right here.",
+)
+
+
+def _pick_variant(options: tuple[str, ...], seed_text: str) -> str:
+    idx = sum(ord(ch) for ch in seed_text.strip()) % len(options)
+    return options[idx]
+
+
+def _detect_small_talk_tone(question: str, explicit_tone: str | None) -> str:
+    q = question.strip().lower()
+    if any(kw in q for kw in ("bye", "goodbye", "good night", "see you", "talk later", "take care", "catch you", "that's all", "thats all")):
+        return "goodbye"
+    if any(kw in q for kw in ("thank you", "thanks", "thank u", "thx", "ty ", "appreciate it", "much appreciated")):
+        return "thanks"
+    if explicit_tone in ("greeting", "thanks", "goodbye", "help"):
+        return explicit_tone
+    if any(kw in q for kw in ("help", "what can you do", "commands", "how to use")):
+        return "help"
+    if any(kw in q for kw in ("hi", "hello", "hey", "good morning", "good afternoon", "good evening", "namaste", "how are you")):
+        return "greeting"
+    return "help"
+
+
+def render_conversational_reply(question: str, plan: FinancialQueryPlan) -> str:
+    """Return a warm, natural response for greetings, thank-yous, goodbyes, or help requests."""
+    tone = _detect_small_talk_tone(question, plan.conversational_tone)
+    if tone == "help":
+        return help_message_text()
+
+    # Use Gemini's warm phrasing only if it contains zero numbers or currency symbols (anti-hallucination safety)
+    custom = (plan.conversational_reply or "").strip()
+    if custom and not re.search(r"₹|\d", custom):
+        return custom
+
+    if tone == "thanks":
+        return _pick_variant(_THANKS_REPLIES, question)
+    if tone == "goodbye":
+        return _pick_variant(_GOODBYE_REPLIES, question)
+    return _pick_variant(_GREETING_REPLIES, question)
+
+
+def _natural_closing_nudge(plan: FinancialQueryPlan, exec_res: MetricExecutionResult) -> str | None:
+    """Provide a subtle, varied, domain-specific conversational closing on deterministic replies."""
+    if exec_res.status != "ok":
+        return None
+    if plan.intent == "payment_budget_plan":
+        return "Would you like to test a different budget amount, or check any vendor's remaining balance?"
+    if plan.intent in ("hypothetical_followup", "hypothetical_scenario_query"):
+        return "Let me know if you'd like to layer in another hypothetical payment or reset the scenario."
+    meta = exec_res.metadata or {}
+    domain = str(meta.get("domain") or "")
+    seed = f"{plan.metric_id}:{len(exec_res.rows)}"
+    if domain == "sales":
+        return _pick_variant(
+            (
+                "Want to zoom into a specific outlet, compare channels, or check `/proof` for the row trail?",
+                "Let me know if you'd like to break this down by outlet or compare it with another month!",
+                "Feel free to ask if you'd like to see AOV or check how Swiggy and Zomato compared here.",
+            ),
+            seed,
+        )
+    if domain == "aggregator":
+        return _pick_variant(
+            (
+                "Would you like to drill down into a specific outlet's payout gap or model resolving one?",
+                "Let me know if you'd like to see which settlements made up that difference or run `/proof`.",
+            ),
+            seed,
+        )
+    if domain == "vendor":
+        return _pick_variant(
+            (
+                "Want to run a what-if payment simulation or build a priority payout plan for a cash budget today?",
+                "Just say the word if you'd like to inspect a specific vendor's aging or test paying them today.",
+            ),
+            seed,
+        )
+    return "Happy to dig deeper or pull `/proof` whenever you'd like!"
 
 
 def answer_financial_question(
@@ -1407,18 +1786,22 @@ def answer_financial_question(
         )
     except (ExternalServiceError, PlanValidationError) as exc:
         return FinancialAnswerResult(
-            reply_text=f"Sorry, I couldn't map that question to an approved financial calculation: {exc.message}",
+            reply_text=f"Sorry, I couldn't quite map that to one of our approved calculations ({exc.message}). Could you rephrase it slightly or try asking about sales, payouts, or vendors?",
             intent="error",
             status="planning_error",
         )
 
     if plan.intent == "greeting_or_help":
-        return FinancialAnswerResult(reply_text=help_message_text(), intent="greeting_or_help")
+        return FinancialAnswerResult(
+            reply_text=render_conversational_reply(question, plan),
+            intent="greeting_or_help",
+            status="greeting",
+        )
 
     if plan.intent == "clarification_needed":
         return FinancialAnswerResult(
             reply_text=plan.clarification_question
-            or "Could you clarify the outlet, aggregator, or date period you'd like me to check?",
+            or "Could you clarify which outlet, aggregator, or date period you'd like me to check?",
             intent="clarification_needed",
             status="clarification_needed",
         )
@@ -1430,7 +1813,29 @@ def answer_financial_question(
             status="unsupported",
         )
 
-    if plan.intent in ("hypothetical_followup", "hypothetical_scenario_query"):
+    if plan.intent == "audit_proof_query":
+        return FinancialAnswerResult(
+            reply_text=build_audit_proof_text(prior_context),
+            intent="audit_proof_query",
+            metric_id=prior_context.result.metric_id if prior_context else None,
+            status="ok",
+        )
+
+    if plan.intent == "payment_budget_plan":
+        exec_res, clarif = _execute_payment_budget_plan(
+            question,
+            plan,
+            prior_context,
+            session_factory=session_factory,
+            tenant_id=tenant_id,
+        )
+        if clarif is not None or exec_res is None:
+            return FinancialAnswerResult(
+                reply_text=clarif or "Please specify a valid INR payment budget.",
+                intent="clarification_needed",
+                status="clarification_needed",
+            )
+    elif plan.intent in ("hypothetical_followup", "hypothetical_scenario_query"):
         exec_res, clarif = _execute_hypothetical_followup(
             question,
             plan,
@@ -1450,14 +1855,21 @@ def answer_financial_question(
             exec_res = execute_metric_plan(sess, tenant_id=tenant_id, plan=plan)
 
     deterministic_text = render_deterministic_reply(plan, exec_res)
+    used_gemini = False
     final_text = deterministic_text
     if use_gemini_explanation and exec_res.status == "ok":
         try:
             explained = planner.explain_financial_result(question, plan=plan, result=exec_res)
             if explained and _passes_explanation_integrity_guard(plan, exec_res, explained):
                 final_text = explained
+                used_gemini = True
         except Exception:
             final_text = deterministic_text
+
+    if not used_gemini:
+        closing = _natural_closing_nudge(plan, exec_res)
+        if closing:
+            final_text += f"\n\n{closing}"
 
     if plan.unsupported_topics:
         final_text += "\n\n" + render_unsupported_reply(question, plan)

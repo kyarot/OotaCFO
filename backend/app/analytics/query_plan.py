@@ -41,6 +41,8 @@ class FinancialQueryPlan(BaseModel):
         "metric_query",
         "hypothetical_followup",
         "hypothetical_scenario_query",
+        "audit_proof_query",
+        "payment_budget_plan",
         "unsupported",
         "clarification_needed",
         "greeting_or_help",
@@ -74,6 +76,10 @@ class FinancialQueryPlan(BaseModel):
     hypothetical_target_vendor: str | None = None
     hypothetical_payment_scope: Literal["outstanding", "overdue", "custom"] | None = None
     hypothetical_resolved_amount: str | None = None
+    budget_amount_inr: str | None = None
+    budget_strategy: Literal["oldest_overdue_first", "highest_overdue_first", "clear_most_vendors"] = (
+        "oldest_overdue_first"
+    )
     hypothetical_action: Literal[
         "resolve_pending_payout",
         "mark_shortfall_paid",
@@ -86,6 +92,8 @@ class FinancialQueryPlan(BaseModel):
     unsupported_topics: list[str] = Field(default_factory=list)
     supported_alternative_metric_id: str | None = None
     clarification_question: str | None = None
+    conversational_tone: Literal["greeting", "thanks", "goodbye", "help"] | None = None
+    conversational_reply: str | None = None
     reasoning_note: str | None = None
 
 
@@ -116,7 +124,7 @@ def validate_query_plan(plan: FinancialQueryPlan) -> FinancialQueryPlan:
         if updates:
             plan = plan.model_copy(update=updates)
 
-    elif plan.intent in ("hypothetical_followup", "hypothetical_scenario_query"):
+    elif plan.intent in ("hypothetical_followup", "hypothetical_scenario_query", "audit_proof_query", "payment_budget_plan"):
         if plan.metric_id and plan.metric_id not in METRICS_REGISTRY:
             plan = plan.model_copy(update={"metric_id": None})
 
