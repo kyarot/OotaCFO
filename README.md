@@ -10,6 +10,47 @@ Both interfaces are powered by a **single FastAPI backend** and a **single Supab
 
 ---
 
+## Live Demo & Evaluator Quick-Start
+
+> **Note:** Both services are hosted on Render's Free tier against the pre-loaded dummy restaurant dataset (`Namma Oota Kitchens Pvt Ltd`, Sep–Nov 2026). If the services have been idle for 15+ minutes, the very first request may take **30–50 seconds** to cold-start.
+
+| Resource | Live Link / Value |
+|---|---|
+| **Web Dashboard (Upload, CFO Overview & Reconciliation)** | [https://oota-cfo-frontend.onrender.com/](https://oota-cfo-frontend.onrender.com/) |
+| **Backend API Health Probe** | [https://oota-cfo-backend.onrender.com/health/ready](https://oota-cfo-backend.onrender.com/health/ready) |
+| **Telegram Bot (`@OotaCFOAssistantBot`)** | [https://t.me/OotaCFOAssistantBot](https://t.me/OotaCFOAssistantBot) |
+| **Demo Admin Access Key** *(sandbox dummy dataset only)* | `Kg7dAjUeqy4Hyj1F-nqho25zshTOtra_9RV0pHPq_MhNJ2pLSnLTIttyxsnefc1W` |
+
+*(Security note: Never expose a real production `ADMIN_API_KEY` publicly; rotate it and keep it secret for live business deployments.)*
+
+### Quick Guide — Web Dashboard
+1. Open [https://oota-cfo-frontend.onrender.com/](https://oota-cfo-frontend.onrender.com/).
+2. Paste the **Demo Admin Access Key** above into the **Admin Access Key** input box (stored in session memory only).
+3. **Check Uploaded Data & Upload Files (`Data Import` tab):**
+   - Click **Load history** to see previously committed batches, row counts, and timestamps.
+   - Or drag and drop `.csv` / `.xlsx` / `.xls` files → click **Upload and Validate Data** (Step A dry-run preview) → review validation tables/warnings and click **Confirm Import** (Step B commit).
+4. **Inspect KPIs & Reconciliation (`CFO Overview` tab):**
+   - Click **CFO Overview** in the top navigation bar → click **Load overview** (optionally filter by **From** / **To** dates).
+   - View POS Net Sales, AOV (excl. Catering), Closing Bank Balance, Overdue Payables, Recharts Outlet/Channel bar charts, Top Overdue Vendors, and Aggregator Settlement Gaps.
+   - Scroll to **Payment Allocation Review** to inspect lump-sum bank transfers matched to multiple bills (`Needs Review`) and click **Confirm Match** or **Reject**.
+
+### Quick Guide — Telegram Bot (`@OotaCFOAssistantBot`)
+1. Open [https://t.me/OotaCFOAssistantBot](https://t.me/OotaCFOAssistantBot) in Telegram and tap **Start** (or message `"Hi"`). *(Open to any private 1-on-1 Telegram chat; group chats are blocked.)*
+2. **Ask by Text or Voice Note:**
+   - *"What were total net sales in November 2026?"*
+   - *"Compare Zomato payouts against POS sales for each outlet in October 2026."*
+   - *"Show my top 5 overdue vendors as of November 30, 2026."* → Follow up with *"For the second vendor, what if I pay their overdue balance today?"*
+   - *"I have ₹5,00,000 today — which vendors should I pay first?"*
+   - Send a **voice note** asking any question — the bot replies with `_Heard: "..."_` followed by verified numbers.
+3. **Try Built-In CFO Commands:**
+   - `/digest` — Instant morning CFO health briefing
+   - `/proof` (or *"Show proof"*) — Calculation formula, row counts, and Excel sheet/row lineage for your last answer
+   - `/report 2026-10` — Generates and sends an A4 PDF board pack directly in Telegram
+   - `/status` — Row counts across committed Supabase tables
+   - `/reset` — Clears your DB-persisted conversation context for a fresh topic
+
+---
+
 ## Problem Statement
 
 Multi-outlet restaurant chains typically operate across fragmented exports and spreadsheets: daily POS channel reports, vendor purchase bills, weekly Swiggy and Zomato settlement sheets, corporate catering invoices, petty cash logs, cashier EOD cash/UPI reconciliations, and bank statements.
@@ -350,7 +391,7 @@ cd backend
    - `/proof` (or *"Show proof"*) — Inspect exact metric definition, date column, matched row count, and sample Excel source lineage (`raw_import_rows`) for the previous answer
    - `/status` — Check active tenant row counts across committed financial tables
    - `/reset` or `/clear` — Clear the caller's persisted conversation history and hypothetical scenario state in PostgreSQL
-6. **Production Webhook Registration (Post-Deploy):** Once the FastAPI backend is deployed behind HTTPS, set `TELEGRAM_WEBHOOK_SECRET` on the backend service and register the webhook with Telegram (`setWebhook`) pointing to `https://<your-backend-host>/api/v1/telegram/webhook` with `secret_token`. *(No production webhook is registered yet as Render deployment is pending.)*
+6. **Production Webhook Registration:** The Render backend webhook (`POST /api/v1/telegram/webhook`) is registered with Telegram using `TELEGRAM_WEBHOOK_SECRET`. Do not run local `dev_polling.py` while the webhook is active; delete the webhook (`deleteWebhook`) first if switching back to local polling.
 
 ---
 
@@ -424,8 +465,10 @@ npm run build
 
 ## Current Deployment Status
 
-- **Implemented & Verified Locally:** React + TanStack Start upload, CFO Overview & Payment Allocation Review dashboard, FastAPI two-step ingestion & private Supabase Storage pipeline, Supabase PostgreSQL schema (`0001`–`0003` migrations + `oota_app_role` RLS), Gemini voice transcription + structured query planning, ReportLab PDF packs, `/digest`, `/proof`, `payment_budget_plan`, and Telegram `dev_polling` bot.
-- **Pending Production Deployment:** Deployment to Render (`render.yaml` defining `oota-cfo-frontend` Node Web Service and `oota-cfo-backend` Python FastAPI Web Service) and production Telegram HTTPS webhook registration (`setWebhook`) have **not** been executed yet. There is no live public production URL at this stage, and the application has zero runtime dependency on Celery or Redis.
+- **Live on Render (Free Tier):**
+  - **Frontend (`oota-cfo-frontend`):** [https://oota-cfo-frontend.onrender.com/](https://oota-cfo-frontend.onrender.com/) (TanStack Start + Nitro SSR + Recharts CFO Overview & Payment Allocation Review UI).
+  - **Backend (`oota-cfo-backend`):** [https://oota-cfo-backend.onrender.com/health/ready](https://oota-cfo-backend.onrender.com/health/ready) (FastAPI + Supabase PostgreSQL `0001`–`0003` + `oota_app_role` RLS + Supabase private Storage + Gemini text/voice + ReportLab PDF).
+  - **Telegram Bot Webhook:** Active on `@OotaCFOAssistantBot` pointing to `https://oota-cfo-backend.onrender.com/api/v1/telegram/webhook`. Zero runtime dependency on Celery or Redis.
 
 ---
 
